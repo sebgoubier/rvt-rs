@@ -329,8 +329,9 @@ pub struct SavedMeshFidelity {
     /// `GImposter` filters (RE-300); each body so drawn carries
     /// [`SAVED_MESH_DETAIL_PROPERTY`] = [`SAVED_MESH_DETAIL_COARSE`].
     pub rendered_content_coarse: bool,
-    /// Style every saved part by its own material, not only the parts of the
-    /// releases in `part_style_releases` (no effect yet).
+    /// Style every saved part of every element by its own material, opaque
+    /// bodies included, not only the see-through parts of doors, windows and
+    /// light fixtures (the parts' style is read on `part_style_releases`).
     pub part_materials_all: bool,
     /// Releases on which a saved part's render style is read as a material's
     /// ElementId. Defaults to the one release that measured it.
@@ -354,11 +355,14 @@ impl Default for SavedMeshFidelity {
 
 impl SavedMeshFidelity {
     /// The settings the viewer's reader enables. Filled in as each switch
-    /// gains an effect.
+    /// gains an effect. The part style is read on 2024 and 2026, the releases
+    /// where at least 99 % of the parts measured carry a `MaterialElem` style.
     #[must_use]
     pub fn viewer() -> Self {
         Self {
             rendered_content_coarse: true,
+            part_materials_all: true,
+            part_style_releases: vec![2024, 2026],
             ..Self::default()
         }
     }
@@ -400,7 +404,10 @@ fn part_style_materials(
 }
 
 /// The runs of a body's triangles part by part, as [`local_mesh`] lays them
-/// out, a see-through part's run naming its material; `None` unless at least
+/// out, a see-through part's run naming its material; with `all_parts`, every
+/// part's run names its style's material (opaque ones too, a body of one style
+/// giving one run) and the result is `None` only for a body with no triangles.
+/// Otherwise `None` unless at least
 /// one part is see-through and at least one is not, where one alpha for the
 /// whole body would draw it all glass or none. An opaque part names no
 /// material and keeps the element's: on the BIM4LCA files a door's opaque
@@ -411,6 +418,7 @@ fn part_material_runs(
     primitives: &[Primitive],
     styles: &BTreeMap<i64, usize>,
     materials: &[super::MaterialInfo],
+    all_parts: bool,
 ) -> Option<Vec<super::PartRun>> {
     let runs: Vec<super::PartRun> = primitives
         .iter()
@@ -434,6 +442,11 @@ fn part_material_runs(
             .and_then(|index| materials.get(index)?.transparency)
             .is_some_and(|t| t.is_finite() && ((1.0 - t.clamp(0.0, 1.0)) as f32) < 1.0)
     };
+    if all_parts {
+        // Every part keeps its own style's material, see-through or not; a part
+        // whose style names no material read keeps the element's.
+        return (!runs.is_empty()).then_some(runs);
+    }
     if !(runs.iter().any(clear) && !runs.iter().all(clear)) {
         return None;
     }
@@ -1045,12 +1058,20 @@ fn attach_impl(
             refusals.push((*index, SAVED_MESH_NO_TRIANGLES.to_string()));
             return Ok(());
         }
-        let has_parts = matches!(
-            ifc_type.to_ascii_uppercase().as_str(),
-            "IFCDOOR" | "IFCWINDOW" | "IFCLIGHTFIXTURE"
-        );
+        let has_parts = fidelity.part_materials_all
+            || matches!(
+                ifc_type.to_ascii_uppercase().as_str(),
+                "IFCDOOR" | "IFCWINDOW" | "IFCLIGHTFIXTURE"
+            );
         if let Some(runs) = has_parts
-            .then(|| part_material_runs(primitives, &style_materials, &part_material_info))
+            .then(|| {
+                part_material_runs(
+                    primitives,
+                    &style_materials,
+                    &part_material_info,
+                    fidelity.part_materials_all,
+                )
+            })
             .flatten()
         {
             part_runs.push((*index, runs));
@@ -2917,5 +2938,75 @@ fn raise_embed_host(
                 value: PropertyValue::Text(SAVED_MESH_BODY_SOURCE.into()),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn primitive(render_style_id: i64) -> Primitive {
+        Primitive {
+            source_owner_id: None,
+            object_index: 0,
+            face_tag: 0,
+            render_style_id,
+            material_id: None,
+            vertices: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: Vec::new(),
+            triangles: vec![[0, 1, 2]],
+            hidden: false,
+            filtered: false,
+        }
+    }
+
+    fn material(name: &str, transparency: f64) -> super::super::MaterialInfo {
+        super::super::MaterialInfo {
+            name: name.to_string(),
+            color_packed: Some(0x00AA_BBCC),
+            transparency: Some(transparency),
+        }
+    }
+
+    #[test]
+    fn all_parts_colours_opaque_runs() {
+        let materials = [material("Glass", 0.8), material("Steel", 0.0)];
+        let styles = BTreeMap::from([(10, 0), (11, 1)]);
+        let primitives = [primitive(10), primitive(11)];
+        let runs = part_material_runs(&primitives, &styles, &materials, true).unwrap();
+        let named: Vec<_> = runs.iter().map(|r| (r.triangles, r.material_index)).collect();
+        assert_eq!(named, [(1, Some(0)), (1, Some(1))]);
+    }
+
+    #[test]
+    fn all_parts_single_style_body() {
+        let materials = [material("Steel", 0.0)];
+        let styles = BTreeMap::from([(11, 0)]);
+        let primitives = [primitive(11), primitive(11)];
+        let runs = part_material_runs(&primitives, &styles, &materials, true).unwrap();
+        let named: Vec<_> = runs.iter().map(|r| r.material_index).collect();
+        assert!(named.iter().all(|m| *m == Some(0)), "{named:?}");
+        assert_eq!(runs.iter().map(|r| r.triangles).sum::<usize>(), 2);
+    }
+
+    #[test]
+    fn render_material_tiny_transparency_is_opaque() {
+        let tiny = 2.35e-38_f64;
+        let materials = [material("Render Material", tiny), material("Glass", 0.8)];
+        let styles = BTreeMap::from([(10, 0), (11, 1)]);
+        let primitives = [primitive(10), primitive(11)];
+        let runs = part_material_runs(&primitives, &styles, &materials, true).unwrap();
+        assert_eq!(runs[0].material_index, Some(0));
+        let alpha = (1.0 - materials[0].transparency.unwrap().clamp(0.0, 1.0)) as f32;
+        assert_eq!(alpha, 1.0);
+        assert_eq!(runs[1].material_index, Some(1));
+    }
+
+    #[test]
+    fn upstream_rule_unchanged_without_option() {
+        let materials = [material("Steel", 0.0), material("Paint", 0.0)];
+        let styles = BTreeMap::from([(10, 0), (11, 1)]);
+        let primitives = [primitive(10), primitive(11)];
+        assert!(part_material_runs(&primitives, &styles, &materials, false).is_none());
     }
 }

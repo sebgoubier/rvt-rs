@@ -707,7 +707,7 @@ pub(crate) struct MaterialRun {
 /// name (each part's triangles and material,
 /// [`super::IfcModel::part_materials`]), and return the spans. Empty, and
 /// `mesh` left as it was, when the runs do not cover its triangles exactly or
-/// name one material only.
+/// name no material and one group only.
 pub(crate) fn order_by_material(
     mesh: &mut body_geometry::Mesh,
     runs: &[super::PartRun],
@@ -738,7 +738,9 @@ pub(crate) fn order_by_material(
             at += run.triangles;
         }
     }
-    if groups.len() < 2 {
+    // One group is drawn on its own only when it names a material: a body of one
+    // style (every part's material read), not one of the element's.
+    if groups.len() < 2 && groups.keys().all(Option::is_none) {
         return Vec::new();
     }
     let mut triangles = Vec::with_capacity(total * copies);
