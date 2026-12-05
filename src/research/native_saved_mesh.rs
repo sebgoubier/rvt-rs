@@ -2233,46 +2233,80 @@ fn segment_distance(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     };
     (p[0] - (a[0] + t * dx)).hypot(p[1] - (a[1] + t * dy))
 }
-/// Whether `p` lies inside `outline` or within `tolerance` (UV units) of it.
-fn inside_or_on(p: [f64; 2], outline: &[[f64; 2]], tolerance: f64) -> bool {
-    inside(p, outline)
-        || (0..outline.len())
-            .any(|i| segment_distance(p, outline[i], outline[(i + 1) % outline.len()]) <= tolerance)
+/// Whether `p` lies inside the area the rings `outline` bound (inside an odd number
+/// of them, so not in a hole) or within `tolerance` (UV units) of one of them.
+fn inside_or_on(p: [f64; 2], outline: &[Vec<[f64; 2]>], tolerance: f64) -> bool {
+    outline.iter().filter(|ring| inside(p, ring)).count() % 2 == 1
+        || outline.iter().any(|ring| {
+            (0..ring.len())
+                .any(|i| segment_distance(p, ring[i], ring[(i + 1) % ring.len()]) <= tolerance)
+        })
 }
-/// `outline` as counter-clockwise triangles whose areas add up to its own, or
-/// an error where they do not (a ring that crosses itself).
-fn triangles_of(outline: &[[f64; 2]]) -> Result<Vec<Triangle>> {
-    let holes: Vec<u32> = Vec::new();
-    let mut indices = Vec::<u32>::new();
-    earcut::Earcut::new().earcut(outline.iter().copied(), &holes, &mut indices);
-    let mut triangles = Vec::new();
-    let mut sum = 0.;
-    for t in indices.chunks_exact(3) {
-        ensure!(
-            t.iter().all(|&k| (k as usize) < outline.len()),
-            FACE_REGIONS
-        );
-        let mut triangle = [
-            outline[t[0] as usize],
-            outline[t[1] as usize],
-            outline[t[2] as usize],
-        ];
-        let twice = cross(triangle[0], triangle[1], triangle[2]);
-        if twice.abs() <= 1e-14 {
-            continue;
-        }
-        if twice < 0. {
-            triangle.swap(1, 2);
-        }
-        sum += twice.abs() / 2.;
-        triangles.push(triangle);
-    }
-    let whole = area(outline).abs();
+/// The area the rings `outline` bound, as counter-clockwise triangles whose areas
+/// add up to it, and that area; or an error where they do not (a ring that crosses
+/// itself, or rings that cross each other). A ring inside an even number of the
+/// others is an outer one, the rings directly inside it its holes, as
+/// [`plane_mesh`] nests a face's loops (RE-329: a region, or the face it splits,
+/// can have holes).
+fn triangles_of(outline: &[Vec<[f64; 2]>]) -> Result<(Vec<Triangle>, f64)> {
     ensure!(
-        !triangles.is_empty() && (sum - whole).abs() <= 1e-7 * whole.max(1e-6),
+        !outline.is_empty() && outline.iter().all(|ring| ring.len() >= 3),
         FACE_REGIONS
     );
-    Ok(triangles)
+    let depths: Vec<usize> = outline
+        .iter()
+        .enumerate()
+        .map(|(i, ring)| {
+            outline
+                .iter()
+                .enumerate()
+                .filter(|(j, other)| *j != i && inside(ring[0], other))
+                .count()
+        })
+        .collect();
+    let mut triangles = Vec::new();
+    let mut whole = 0.;
+    let mut sum = 0.;
+    for (i, outer) in outline.iter().enumerate() {
+        if depths[i] % 2 != 0 {
+            continue;
+        }
+        let mut points = outer.clone();
+        let mut holes: Vec<u32> = Vec::new();
+        let mut expected = area(outer).abs();
+        for (j, hole) in outline.iter().enumerate() {
+            if depths[j] == depths[i] + 1 && inside(hole[0], outer) {
+                holes.push(points.len() as u32);
+                points.extend_from_slice(hole);
+                expected -= area(hole).abs();
+            }
+        }
+        whole += expected;
+        let mut indices = Vec::<u32>::new();
+        earcut::Earcut::new().earcut(points.iter().copied(), &holes, &mut indices);
+        for t in indices.chunks_exact(3) {
+            ensure!(t.iter().all(|&k| (k as usize) < points.len()), FACE_REGIONS);
+            let mut triangle = [
+                points[t[0] as usize],
+                points[t[1] as usize],
+                points[t[2] as usize],
+            ];
+            let twice = cross(triangle[0], triangle[1], triangle[2]);
+            if twice.abs() <= 1e-14 {
+                continue;
+            }
+            if twice < 0. {
+                triangle.swap(1, 2);
+            }
+            sum += twice.abs() / 2.;
+            triangles.push(triangle);
+        }
+    }
+    ensure!(
+        !triangles.is_empty() && whole > 0. && (sum - whole).abs() <= 1e-7 * whole.max(1e-6),
+        FACE_REGIONS
+    );
+    Ok((triangles, whole))
 }
 /// The area `subject` shares with the counter-clockwise triangle `clip`:
 /// Sutherland–Hodgman against its three sides.
@@ -2308,10 +2342,13 @@ fn shared_area_of(a: &[Triangle], b: &[Triangle], work: &mut usize) -> Result<f6
         .map(|s| b.iter().map(|c| shared_area(s, c)).sum::<f64>())
         .sum())
 }
-/// Whether `regions`, rings in the parent's UV plane, tile `parent`, a single
-/// ring (RE-329). `tolerance` is a length in UV units and, times the parent's
+/// Whether `regions`, each the rings of one region in the parent's UV plane, tile
+/// `parent`, the rings of the face they split (RE-329); any of them can have holes,
+/// the area of a set of rings being the one [`triangles_of`] covers. `tolerance` is
+/// a length in UV units and, times the parent's
 /// area, the tolerance on every area compared. Every region vertex lies inside
-/// the parent or within `tolerance` of its outline; every region's area is
+/// the parent (not in one of its holes) or within `tolerance` of one of its rings;
+/// every region's area is
 /// inside the parent (the area it shares with the parent's triangles equals
 /// its own, which also refuses an edge that crosses a notch of a non-convex
 /// parent); no two regions share area (so no region is listed twice); and the
@@ -2324,8 +2361,8 @@ fn shared_area_of(a: &[Triangle], b: &[Triangle], work: &mut usize) -> Result<f6
 /// costs the product of their counts, which is charged to `work`, the face's counter
 /// ([`PLANAR_WORK_BUDGET`]): a face past it does not tile (#1770).
 fn regions_tile(
-    parent: &[[f64; 2]],
-    regions: &[&[[f64; 2]]],
+    parent: &[Vec<[f64; 2]>],
+    regions: &[&[Vec<[f64; 2]>]],
     tolerance: f64,
     work: &mut u64,
 ) -> bool {
@@ -2334,8 +2371,8 @@ fn regions_tile(
 
 /// [`regions_tile`] with the work it may charge to `face_work` given as `budget`.
 fn regions_tile_within(
-    parent: &[[f64; 2]],
-    regions: &[&[[f64; 2]]],
+    parent: &[Vec<[f64; 2]>],
+    regions: &[&[Vec<[f64; 2]>]],
     tolerance: f64,
     face_work: &mut u64,
     budget: u64,
@@ -2343,27 +2380,30 @@ fn regions_tile_within(
     if regions.len() > 256 {
         return false;
     }
-    let parent_area = area(parent).abs();
-    let area_tolerance = tolerance * parent_area.max(1e-6);
-    let Ok(parent_triangles) = triangles_of(parent) else {
+    let Ok((parent_triangles, parent_area)) = triangles_of(parent) else {
         return false;
     };
+    let area_tolerance = tolerance * parent_area.max(1e-6);
+    let parent_points = parent.iter().map(Vec::len).sum::<usize>() as u64;
     let mut tiles: Vec<Vec<Triangle>> = Vec::new();
     let mut covered = 0.;
     let mut work = 0usize;
     for outline in regions {
-        *face_work =
-            face_work.saturating_add((outline.len() as u64).saturating_mul(parent.len() as u64));
+        let points = outline.iter().map(Vec::len).sum::<usize>() as u64;
+        *face_work = face_work.saturating_add(points.saturating_mul(parent_points));
         if *face_work > budget {
             return false;
         }
-        if !outline.iter().all(|&p| inside_or_on(p, parent, tolerance)) {
+        if !outline
+            .iter()
+            .flatten()
+            .all(|&p| inside_or_on(p, parent, tolerance))
+        {
             return false;
         }
-        let Ok(tile) = triangles_of(outline) else {
+        let Ok((tile, tile_area)) = triangles_of(outline) else {
             return false;
         };
-        let tile_area = area(outline).abs();
         let Ok(inside_area) = shared_area_of(&tile, &parent_triangles, &mut work) else {
             return false;
         };
@@ -2384,9 +2424,13 @@ fn regions_tile_within(
     (covered - parent_area).abs() <= area_tolerance
 }
 /// A plane face whose regions are further plane faces on the same plane, each
-/// with one loop and no regions of its own, listed once, that tile its single
-/// outline (`regions_tile`) only has its area split (RE-329): the face is
-/// drawn whole. Anything else keeps the face refused.
+/// with no regions of its own, listed once, that tile its area (`regions_tile`;
+/// the face and any region can have holes) only has its area split (RE-329). The
+/// face is drawn whole, unless a region has a render style other than the face's
+/// (the glass porthole of a washer's front, the two finishes of a window's frame,
+/// Snowdon Towers Architectural 2026): then the regions are returned, in the
+/// face's order, for [`face_parts_indexed`] to draw each with its own style where
+/// it is asked to. Anything else keeps the face refused.
 fn plane_regions_tile(
     g: &ObjectGraph,
     index: &PointerIndex<'_>,
@@ -2394,7 +2438,7 @@ fn plane_regions_tile(
     plane: usize,
     regions: &[Fv],
     work: &mut u64,
-) -> Result<()> {
+) -> Result<Vec<usize>> {
     let basis = |si: usize| -> Result<[[f64; 3]; 3]> {
         let s = &g.objects[si];
         Ok([
@@ -2403,28 +2447,39 @@ fn plane_regions_tile(
             point::<3>(&s.fields["m_yVec"])?,
         ])
     };
-    // The parent's ring and every region's are earcut and tested against each other,
+    let style = |face: usize| {
+        crate::native_metadata::identifier(&g.objects[face].fields["m_renderStyleId"])
+            .context("render style id")
+    };
+    // The parent's rings and every region's are earcut and tested against each other,
     // so together they hold no more points than one planar face may (#1770).
     let mut left = PLANAR_FACE_POINT_BUDGET;
-    let mut single_ring = |face: usize| -> Result<Vec<[f64; 2]>> {
-        let li = index
+    let mut rings_of = |face: usize| -> Result<Vec<Vec<[f64; 2]>>> {
+        let mut li = index
             .resolve(face, &g.objects[face].fields["m_pFirstLoop"])?
             .context(FACE_REGIONS)?;
-        ensure!(
-            index
-                .resolve(li, &g.objects[li].fields["m_nextLoop"])?
-                .is_none(),
-            FACE_REGIONS
-        );
-        let ring = ring_impl(g, index, face, li, EdgeSide::Cylinder, left)?;
-        left = left.saturating_sub(ring.len());
-        Ok(ring)
+        let mut seen = BTreeSet::new();
+        let mut rings = Vec::new();
+        loop {
+            ensure!(seen.insert(li), "loop-list cycle");
+            let ring = ring_impl(g, index, face, li, EdgeSide::Cylinder, left)?;
+            left = left.saturating_sub(ring.len());
+            rings.push(ring);
+            match index.resolve(li, &g.objects[li].fields["m_nextLoop"])? {
+                Some(next) => li = next,
+                None => break,
+            }
+        }
+        Ok(rings)
     };
     let parent_basis = basis(plane)?;
-    let parent = single_ring(fi)?;
+    let parent_style = style(fi)?;
+    let parent = rings_of(fi)?;
     ensure!(regions.len() <= 256, FACE_REGIONS);
     let mut listed = BTreeSet::new();
-    let mut outlines: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut order = Vec::new();
+    let mut own_style = false;
+    let mut outlines: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
     for value in regions {
         let ri = index.resolve(fi, value)?.context(FACE_REGIONS)?;
         ensure!(listed.insert(ri), FACE_REGIONS);
@@ -2448,9 +2503,11 @@ fn plane_regions_tile(
                 .all(|(a, b)| (a - b).abs() <= 1e-9),
             FACE_REGIONS
         );
-        outlines.push(single_ring(ri)?);
+        own_style |= style(ri)? != parent_style;
+        order.push(ri);
+        outlines.push(rings_of(ri)?);
     }
-    let rings: Vec<&[[f64; 2]]> = outlines.iter().map(Vec::as_slice).collect();
+    let rings: Vec<&[Vec<[f64; 2]>]> = outlines.iter().map(Vec::as_slice).collect();
     let tiles = regions_tile(&parent, &rings, 1e-7, work);
     // A face the budget stopped says so, as every other planar face does.
     ensure!(
@@ -2461,7 +2518,7 @@ fn plane_regions_tile(
             FACE_REGIONS
         }
     );
-    Ok(())
+    Ok(if own_style { order } else { Vec::new() })
 }
 /// Returns no mesh for a face with no trimming boundary (an auxiliary surface).
 pub fn face(g: &ObjectGraph, fi: usize) -> Result<Option<FaceMesh>> {
@@ -2487,9 +2544,23 @@ fn face_indexed(
     fi: usize,
     hermite: HermiteFaces<'_>,
 ) -> Result<Option<FaceMesh>> {
+    Ok(face_parts_indexed(g, index, fi, hermite, false)?.and_then(|mut parts| parts.pop()))
+}
+/// The meshes [`face_indexed`] draws a face with: one, or, where `per_region` is asked
+/// and the face is a plane whose regions have their own render styles
+/// ([`plane_regions_tile`]), one a region, each with its region's style, in the
+/// face's order, that together cover the face. `None` for a face with no trimming
+/// boundary.
+fn face_parts_indexed(
+    g: &ObjectGraph,
+    index: &PointerIndex<'_>,
+    fi: usize,
+    hermite: HermiteFaces<'_>,
+    per_region: bool,
+) -> Result<Option<Vec<FaceMesh>>> {
     let f = g.objects.get(fi).context("face index")?;
     ensure!(f.class_name == "Face", "not Face");
-    let Some(mut li) = index.resolve(fi, &f.fields["m_pFirstLoop"])? else {
+    let Some(li) = index.resolve(fi, &f.fields["m_pFirstLoop"])? else {
         return Ok(None);
     };
     let regions = f.fields["m_faceRegions"]
@@ -2500,11 +2571,11 @@ fn face_indexed(
         .context("face surface")?;
     let p = &g.objects[pi];
     if p.class_name == "CylSurf" {
-        return Ok(Some(cylinder_face(
+        return Ok(Some(vec![cylinder_face(
             g,
             fi,
             CylinderTessellationProfile::default(),
-        )?));
+        )?]));
     }
     // `HermiteSurf` (RE-460) is routed behind `RVT_2085_HERMITE_RECOVERY`, as its
     // bodies are measured against Revit's exports on the contributor's family alone (#2085),
@@ -2516,19 +2587,21 @@ fn face_indexed(
                 let (mesh, repaired) =
                     crate::native_parametric_mesh::face_with_perimeter_evidence(g, fi)?;
                 *evidence = Some(evidence.unwrap_or(false) || repaired);
-                return Ok(Some(mesh));
+                return Ok(Some(vec![mesh]));
             }
             HermiteFaces::Bounded => {
-                return Ok(Some(crate::native_parametric_mesh::hermite_face_within(
-                    g,
-                    fi,
-                    crate::native_parametric_mesh::HERMITE_TARGET_TRIANGLES_PER_FACE,
-                )?));
+                return Ok(Some(vec![
+                    crate::native_parametric_mesh::hermite_face_within(
+                        g,
+                        fi,
+                        crate::native_parametric_mesh::HERMITE_TARGET_TRIANGLES_PER_FACE,
+                    )?,
+                ]));
             }
         }
     }
     if matches!(p.class_name.as_str(), "SurfRev" | "RuledSurf" | "ConeSurf") {
-        return Ok(Some(crate::native_parametric_mesh::face(g, fi)?));
+        return Ok(Some(vec![crate::native_parametric_mesh::face(g, fi)?]));
     }
     ensure!(
         p.class_name == "Plane",
@@ -2538,10 +2611,11 @@ fn face_indexed(
     // The work of the whole face: the tests of its regions, its outer rings and a
     // second try after a split share one budget (#1748, #1770).
     let mut work = 0;
-    if !regions.is_empty() {
-        plane_regions_tile(g, index, fi, pi, regions, &mut work)?;
-    }
-    let origin = point::<3>(&p.fields["m_origin"])?;
+    let own_regions = if regions.is_empty() {
+        Vec::new()
+    } else {
+        plane_regions_tile(g, index, fi, pi, regions, &mut work)?
+    };
     let x = point::<3>(&p.fields["m_xVec"])?;
     let y = point::<3>(&p.fields["m_yVec"])?;
     let orient = p.fields["m_orientFlag"]
@@ -2558,9 +2632,63 @@ fn face_indexed(
     for v in &mut normal {
         *v /= if orient { norm } else { -norm }
     }
+    let mut points = 0;
+    if per_region && !own_regions.is_empty() {
+        // Each region on its own plane (the face's basis within 1e-9), facing as the
+        // face does; all of them share the face's budgets.
+        return own_regions
+            .iter()
+            .map(|&ri| {
+                let first = index
+                    .resolve(ri, &g.objects[ri].fields["m_pFirstLoop"])?
+                    .context(FACE_REGIONS)?;
+                plane_face_mesh(g, index, ri, first, orient, normal, &mut work, &mut points)
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(Some);
+    }
+    Ok(Some(vec![plane_face_mesh(
+        g,
+        index,
+        fi,
+        li,
+        orient,
+        normal,
+        &mut work,
+        &mut points,
+    )?]))
+}
+
+/// The mesh of the plane face `fi` from its first loop `li`, on its own plane's
+/// basis, wound as `orient` says and facing `normal`, with its own tag and render
+/// style. Its points are added to `points` and its work to `work`, those of the
+/// face it is drawn for.
+#[allow(clippy::too_many_arguments)]
+fn plane_face_mesh(
+    g: &ObjectGraph,
+    index: &PointerIndex<'_>,
+    fi: usize,
+    mut li: usize,
+    orient: bool,
+    normal: [f64; 3],
+    work: &mut u64,
+    points: &mut usize,
+) -> Result<FaceMesh> {
+    let f = &g.objects[fi];
+    let pi = index
+        .resolve(fi, &f.fields["m_pSurf"])?
+        .context("face surface")?;
+    let p = &g.objects[pi];
+    ensure!(
+        p.class_name == "Plane",
+        "unsupported surface {}",
+        p.class_name
+    );
+    let origin = point::<3>(&p.fields["m_origin"])?;
+    let x = point::<3>(&p.fields["m_xVec"])?;
+    let y = point::<3>(&p.fields["m_yVec"])?;
     let mut loops = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut points = 0;
     loop {
         ensure!(seen.insert(li), "loop-list cycle");
         let ring = ring_impl(
@@ -2569,22 +2697,22 @@ fn face_indexed(
             fi,
             li,
             EdgeSide::Plane,
-            PLANAR_FACE_POINT_BUDGET - points,
+            PLANAR_FACE_POINT_BUDGET.saturating_sub(*points),
         )?;
-        points = planar_points_with(points, ring.len()).context(PLANAR_BUDGET_EXCEEDED)?;
+        *points = planar_points_with(*points, ring.len()).context(PLANAR_BUDGET_EXCEEDED)?;
         loops.push(ring);
         match index.resolve(li, &g.objects[li].fields["m_nextLoop"])? {
             Some(next) => li = next,
             None => break,
         }
     }
-    let (vertices, triangles) = match plane_mesh(&loops, orient, origin, x, y, &mut work) {
+    let (vertices, triangles) = match plane_mesh(&loops, orient, origin, x, y, work) {
         Err(error) if error.to_string().starts_with(AREA_MISMATCH) => {
             // The outline of two lobes that touch at a vertex is one ring that visits
             // it twice, which earcut covers a sliver beside (#1732): split, once.
-            match split_pinched_rings(&loops, &mut work, PLANAR_WORK_BUDGET)? {
+            match split_pinched_rings(&loops, work, PLANAR_WORK_BUDGET)? {
                 Some(split) => {
-                    plane_mesh(&split, orient, origin, x, y, &mut work).map_err(|second| {
+                    plane_mesh(&split, orient, origin, x, y, work).map_err(|second| {
                         // A face the second try runs out of budget on says so.
                         if second.to_string().starts_with(PLANAR_BUDGET_EXCEEDED) {
                             second
@@ -2599,7 +2727,7 @@ fn face_indexed(
         other => other?,
     };
     let vertex_count = vertices.len();
-    Ok(Some(FaceMesh {
+    Ok(FaceMesh {
         face_index: fi,
         face_tag: f.fields["m_GInfo"]["m_tag"].as_i64().unwrap_or(-1),
         render_style_id: crate::native_metadata::identifier(&f.fields["m_renderStyleId"])
@@ -2610,7 +2738,7 @@ fn face_indexed(
         normals: vec![normal; vertex_count],
         analytic_surface: None,
         trim_uv: Vec::new(),
-    }))
+    })
 }
 
 /// The text a planar face is refused with when its triangles do not add up to its rings' area.
@@ -3838,8 +3966,10 @@ pub(crate) fn graphics_impl<'a>(
                     } else {
                         HermiteFaces::Refused
                     };
-                    match face_indexed(g, index, fi, hermite)? {
-                        Some(m) => {
+                    // A plane whose regions have their own styles is drawn a region a
+                    // primitive, each with its style, for the materials by part.
+                    match face_parts_indexed(g, index, fi, hermite, true)? {
+                        Some(parts) => {
                             let face = &g.objects[fi];
                             if let Some(si) = index.resolve(fi, &face.fields["m_pSurf"])? {
                                 let surface = &g.objects[si];
@@ -3851,23 +3981,25 @@ pub(crate) fn graphics_impl<'a>(
                                     out.has_collapsed_ruled_profile = true;
                                 }
                             }
-                            let normals = if m.normals.len() == m.vertices.len() {
-                                m.normals.clone()
-                            } else {
-                                vec![m.normal; m.vertices.len()]
-                            };
-                            decoded.push(Primitive {
-                                source_owner_id: selected.source_owner_id,
-                                object_index: oi,
-                                face_tag: m.face_tag,
-                                render_style_id: m.render_style_id,
-                                material_id: None,
-                                vertices: m.vertices,
-                                normals,
-                                triangles: m.triangles,
-                                hidden: selected.hidden,
-                                filtered: selected.filtered,
-                            })
+                            for m in parts {
+                                let normals = if m.normals.len() == m.vertices.len() {
+                                    m.normals.clone()
+                                } else {
+                                    vec![m.normal; m.vertices.len()]
+                                };
+                                decoded.push(Primitive {
+                                    source_owner_id: selected.source_owner_id,
+                                    object_index: oi,
+                                    face_tag: m.face_tag,
+                                    render_style_id: m.render_style_id,
+                                    material_id: None,
+                                    vertices: m.vertices,
+                                    normals,
+                                    triangles: m.triangles,
+                                    hidden: selected.hidden,
+                                    filtered: selected.filtered,
+                                })
+                            }
                         }
                         None => {
                             let empty_trim = empty_trims
@@ -4246,9 +4378,11 @@ mod tests {
         vec![[0., 0.], [2., 0.], [2., 1.], [1., 1.], [1., 2.], [0., 2.]]
     }
 
+    // Whether single rings tile a single ring.
     fn tile(parent: &[[f64; 2]], regions: &[Vec<[f64; 2]>]) -> bool {
-        let rings: Vec<&[[f64; 2]]> = regions.iter().map(Vec::as_slice).collect();
-        regions_tile(parent, &rings, TOLERANCE, &mut 0)
+        let sets: Vec<Vec<Vec<[f64; 2]>>> = regions.iter().map(|r| vec![r.clone()]).collect();
+        let rings: Vec<&[Vec<[f64; 2]>]> = sets.iter().map(Vec::as_slice).collect();
+        regions_tile(&[parent.to_vec()], &rings, TOLERANCE, &mut 0)
     }
 
     // How the work of a face's regions can go wrong: counted for each call and not for the
@@ -4259,32 +4393,54 @@ mod tests {
     fn the_vertex_tests_of_a_faces_regions_are_charged_to_the_faces_work() {
         let parent = rect(0., 0., 2., 1.);
         let regions = [rect(0., 0., 1., 1.), rect(1., 0., 2., 1.)];
-        let rings: Vec<&[[f64; 2]]> = regions.iter().map(Vec::as_slice).collect();
+        let sets: Vec<Vec<Vec<[f64; 2]>>> = regions.iter().map(|r| vec![r.clone()]).collect();
+        let rings: Vec<&[Vec<[f64; 2]>]> = sets.iter().map(Vec::as_slice).collect();
+        let parent_rings = [parent.clone()];
         // Each region's 4 vertices against the parent's 4: 16 a region, 32 in all.
         let mut work = 0;
         assert!(regions_tile_within(
-            &parent, &rings, TOLERANCE, &mut work, 32
+            &parent_rings,
+            &rings,
+            TOLERANCE,
+            &mut work,
+            32
         ));
         assert_eq!(work, 32);
         let mut work = 0;
         assert!(!regions_tile_within(
-            &parent, &rings, TOLERANCE, &mut work, 31
+            &parent_rings,
+            &rings,
+            TOLERANCE,
+            &mut work,
+            31
         ));
         assert!(work > 31);
         let mut work = 0;
         assert!(regions_tile_within(
-            &parent, &rings, TOLERANCE, &mut work, 40
+            &parent_rings,
+            &rings,
+            TOLERANCE,
+            &mut work,
+            40
         ));
         assert!(!regions_tile_within(
-            &parent, &rings, TOLERANCE, &mut work, 40
+            &parent_rings,
+            &rings,
+            TOLERANCE,
+            &mut work,
+            40
         ));
         assert!(work > 40);
         // Regions that do not tile leave the counter within the budget.
-        let left = rect(0., 0., 1., 1.);
+        let left = [rect(0., 0., 1., 1.)];
         let twice = [left.as_slice(), left.as_slice()];
         let mut work = 0;
         assert!(!regions_tile_within(
-            &parent, &twice, TOLERANCE, &mut work, 100
+            &parent_rings,
+            &twice,
+            TOLERANCE,
+            &mut work,
+            100
         ));
         assert!(work <= 100);
         // At the real budget the face tiles, as it does through `tile`.
@@ -5475,5 +5631,315 @@ mod tests {
             meshes.diagnostics
         );
         assert!(!meshes.diagnostics.is_empty());
+    }
+
+    // A planar face of a generated graph: its loops, each the edges of one ring as
+    // polylines in the plane z = 0 (u along x, v along y), and its render style.
+    struct PlanarFace {
+        loops: Vec<Vec<Vec<[f64; 2]>>>,
+        style: i64,
+    }
+
+    // The edges of the closed polygon `points`, one straight edge a side.
+    fn polygon_edges(points: &[[f64; 2]]) -> Vec<Vec<[f64; 2]>> {
+        (0..points.len())
+            .map(|i| vec![points[i], points[(i + 1) % points.len()]])
+            .collect()
+    }
+
+    // A disc of radius `r` about `c` as Revit saves a hole or its plug: a loop of
+    // two edges, each a half circle of 32 spans.
+    fn disc_edges(c: [f64; 2], r: f64) -> Vec<Vec<[f64; 2]>> {
+        let half = |from: f64| -> Vec<[f64; 2]> {
+            (0..=32)
+                .map(|k| {
+                    let t = from + PI * k as f64 / 32.;
+                    [c[0] + r * t.cos(), c[1] + r * t.sin()]
+                })
+                .collect()
+        };
+        vec![half(0.), half(PI)]
+    }
+
+    // The area of a disc as `disc_edges` draws it: 64 isosceles triangles.
+    fn disc_area(r: f64) -> f64 {
+        32. * r * r * (2. * PI / 64.).sin()
+    }
+
+    // A generated graph of one `Geometry` holding one face on the plane z = 0
+    // whose `m_faceRegions` are `regions`, each a face on its own plane of the same
+    // basis, not listed by the `Geometry` (as the samples' region faces are not).
+    fn planar_regions_graph(
+        parent: &PlanarFace,
+        regions: &[PlanarFace],
+    ) -> crate::native_parameters::ObjectGraph {
+        use serde_json::{Value, json};
+        let reference = |index: Option<usize>| json!({"pointer_token": index.map_or(0, |i| i + 1), "offset": 0});
+        let faces: Vec<&PlanarFace> = std::iter::once(parent).chain(regions).collect();
+        // Each face's first record: the face, its plane, then each loop and its edges.
+        let mut starts = Vec::new();
+        let mut next = 1;
+        for face in &faces {
+            starts.push(next);
+            next += 2 + face
+                .loops
+                .iter()
+                .map(|edges| 1 + edges.len())
+                .sum::<usize>();
+        }
+        let mut records: Vec<(&str, Value)> = vec![(
+            "Geometry",
+            json!({"m_pFaces": [reference(Some(starts[0]))]}),
+        )];
+        for (n, face) in faces.iter().enumerate() {
+            let at = starts[n];
+            let region_refs: Vec<Value> = if n == 0 {
+                starts[1..].iter().map(|&i| reference(Some(i))).collect()
+            } else {
+                Vec::new()
+            };
+            records.push((
+                "Face",
+                json!({
+                    "m_pFirstLoop": reference(Some(at + 2)),
+                    "m_pSurf": reference(Some(at + 1)),
+                    "m_faceRegions": region_refs,
+                    "m_faceFlags_v9": 0,
+                    "m_renderStyleId": face.style,
+                }),
+            ));
+            records.push((
+                "Plane",
+                json!({
+                    "m_origin": [0., 0., 0.], "m_xVec": [1., 0., 0.], "m_yVec": [0., 1., 0.],
+                    "m_orientFlag": true,
+                }),
+            ));
+            let mut li = at + 2;
+            for (k, edges) in face.loops.iter().enumerate() {
+                let next_loop = li + 1 + edges.len();
+                records.push((
+                    "EdgeLoop",
+                    json!({
+                        "m_pFace": reference(Some(at)),
+                        "m_next": reference(Some(li + 1)),
+                        "m_nextLoop": reference((k + 1 < face.loops.len()).then_some(next_loop)),
+                        "m_open": false,
+                    }),
+                ));
+                for (j, points) in edges.iter().enumerate() {
+                    let successor = if j + 1 < edges.len() { li + 2 + j } else { li };
+                    let point = |uv: [f64; 2]| json!({"uv": [uv, uv]});
+                    let interior: Vec<Value> = points[1..points.len() - 1]
+                        .iter()
+                        .map(|&p| point(p))
+                        .collect();
+                    records.push((
+                        "Edge",
+                        json!({
+                            "m_pFace": [reference(Some(at)), reference(None)],
+                            "m_next": [reference(Some(successor)), reference(None)],
+                            "m_firstAndLastEdgePnts": [point(points[0]), point(points[points.len() - 1])],
+                            "m_interiorEdgePnts": interior,
+                        }),
+                    ));
+                }
+                li = next_loop;
+            }
+        }
+        let objects: Vec<Value> = records
+            .into_iter()
+            .enumerate()
+            .map(|(index, (class, fields))| {
+                json!({
+                    "class_tag": 0, "class_name": class, "token": index + 1,
+                    "start": 0, "fields_end": 0, "fields": fields,
+                })
+            })
+            .collect();
+        serde_json::from_value(json!({"consumed_bytes": 0, "objects": objects, "edges": []}))
+            .expect("generated planar regions graph")
+    }
+
+    // The area of a decoded primitive in the plane z = 0, every triangle facing +z.
+    fn primitive_area(mesh: &super::Primitive) -> f64 {
+        mesh.triangles
+            .iter()
+            .map(|t| {
+                let [a, b, c] = t.map(|i| mesh.vertices[i as usize]);
+                let twice = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+                assert!(twice > 0., "inverted triangle");
+                twice * 0.5
+            })
+            .sum()
+    }
+
+    // The washer's front (Snowdon Towers Architectural 2026): a parent of one loop,
+    // a region with a hole (loops of 4 and 2 edges) and the disc that fills it.
+    fn washer_front(disc_style: i64) -> crate::native_parameters::ObjectGraph {
+        let outline = rect(0., 0., 4., 3.);
+        let porthole = disc_edges([2., 1.5], 1.);
+        planar_regions_graph(
+            &PlanarFace {
+                loops: vec![polygon_edges(&outline)],
+                style: 7,
+            },
+            &[
+                PlanarFace {
+                    loops: vec![polygon_edges(&outline), porthole.clone()],
+                    style: 7,
+                },
+                PlanarFace {
+                    loops: vec![porthole],
+                    style: disc_style,
+                },
+            ],
+        )
+    }
+
+    #[test]
+    fn face_regions_ring_with_hole_tiles() {
+        let meshes = decode(&washer_front(7));
+        assert!(meshes.diagnostics.is_empty(), "{:?}", meshes.diagnostics);
+        // One style: the parent is drawn whole, as before.
+        let [mesh] = meshes.primitives.as_slice() else {
+            panic!("one primitive expected: {}", meshes.primitives.len());
+        };
+        assert_eq!(mesh.render_style_id, 7);
+        assert!((primitive_area(mesh) - 12.).abs() < 1e-9);
+    }
+
+    // The dishwasher's front: a region with three holes and the three discs.
+    #[test]
+    fn face_regions_three_holes_tiles() {
+        let outline = rect(0., 0., 6., 3.);
+        let discs: Vec<_> = [1.5, 3., 4.5]
+            .iter()
+            .map(|&x| disc_edges([x, 1.5], 0.5))
+            .collect();
+        let mut holed = vec![polygon_edges(&outline)];
+        holed.extend(discs.iter().cloned());
+        let mut regions = vec![PlanarFace {
+            loops: holed,
+            style: 7,
+        }];
+        regions.extend(discs.into_iter().map(|disc| PlanarFace {
+            loops: vec![disc],
+            style: 7,
+        }));
+        let meshes = decode(&planar_regions_graph(
+            &PlanarFace {
+                loops: vec![polygon_edges(&outline)],
+                style: 7,
+            },
+            &regions,
+        ));
+        assert!(meshes.diagnostics.is_empty(), "{:?}", meshes.diagnostics);
+        let [mesh] = meshes.primitives.as_slice() else {
+            panic!("one primitive expected: {}", meshes.primitives.len());
+        };
+        assert!((primitive_area(mesh) - 18.).abs() < 1e-9);
+    }
+
+    // The medallion's frame: a parent with a hole, four regions of one loop each
+    // around it.
+    fn frame(tiles: usize, styles: [i64; 4]) -> crate::native_parameters::ObjectGraph {
+        let bars = [
+            rect(0., 0., 4., 1.),
+            rect(0., 3., 4., 4.),
+            rect(0., 1., 1., 3.),
+            rect(3., 1., 4., 3.),
+        ];
+        let regions: Vec<PlanarFace> = bars
+            .iter()
+            .zip(styles)
+            .take(tiles)
+            .map(|(bar, style)| PlanarFace {
+                loops: vec![polygon_edges(bar)],
+                style,
+            })
+            .collect();
+        planar_regions_graph(
+            &PlanarFace {
+                loops: vec![
+                    polygon_edges(&rect(0., 0., 4., 4.)),
+                    polygon_edges(&rect(1., 1., 3., 3.)),
+                ],
+                style: 7,
+            },
+            &regions,
+        )
+    }
+
+    #[test]
+    fn face_regions_holed_parent_tiles() {
+        let meshes = decode(&frame(4, [7; 4]));
+        assert!(meshes.diagnostics.is_empty(), "{:?}", meshes.diagnostics);
+        let [mesh] = meshes.primitives.as_slice() else {
+            panic!("one primitive expected: {}", meshes.primitives.len());
+        };
+        assert!((primitive_area(mesh) - 12.).abs() < 1e-9);
+    }
+
+    #[test]
+    fn face_regions_gap_still_refused() {
+        // Three bars of the frame leave the fourth uncovered.
+        let meshes = decode(&frame(3, [7; 4]));
+        assert!(meshes.primitives.is_empty());
+        assert!(
+            meshes
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("face regions need subdivision")),
+            "{:?}",
+            meshes.diagnostics
+        );
+        // A hole region with no plug leaves the porthole uncovered.
+        let outline = rect(0., 0., 4., 3.);
+        let meshes = decode(&planar_regions_graph(
+            &PlanarFace {
+                loops: vec![polygon_edges(&outline)],
+                style: 7,
+            },
+            &[PlanarFace {
+                loops: vec![polygon_edges(&outline), disc_edges([2., 1.5], 1.)],
+                style: 7,
+            }],
+        ));
+        assert!(meshes.primitives.is_empty());
+        assert!(
+            meshes
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("face regions need subdivision")),
+            "{:?}",
+            meshes.diagnostics
+        );
+    }
+
+    #[test]
+    fn face_regions_own_style_drawn_per_region() {
+        // The glass porthole: its own style draws each region with its own.
+        let meshes = decode(&washer_front(9));
+        assert!(meshes.diagnostics.is_empty(), "{:?}", meshes.diagnostics);
+        let [ring, disc] = meshes.primitives.as_slice() else {
+            panic!("two primitives expected: {}", meshes.primitives.len());
+        };
+        assert_eq!((ring.render_style_id, disc.render_style_id), (7, 9));
+        let (ring_area, disc_area_drawn) = (primitive_area(ring), primitive_area(disc));
+        assert!((disc_area_drawn - disc_area(1.)).abs() < 1e-9);
+        assert!((ring_area + disc_area_drawn - 12.).abs() < 1e-9);
+        // The windows' frames: two styles among four bars of a holed parent.
+        let meshes = decode(&frame(4, [7, 7, 8, 8]));
+        assert!(meshes.diagnostics.is_empty(), "{:?}", meshes.diagnostics);
+        assert_eq!(meshes.primitives.len(), 4);
+        let styles: Vec<i64> = meshes
+            .primitives
+            .iter()
+            .map(|m| m.render_style_id)
+            .collect();
+        assert_eq!(styles, [7, 7, 8, 8]);
+        let total: f64 = meshes.primitives.iter().map(primitive_area).sum();
+        assert!((total - 12.).abs() < 1e-9);
     }
 }
