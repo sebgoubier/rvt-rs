@@ -1195,18 +1195,47 @@ fn attach_impl(
     let coarse_ids = coarse_retry.take();
     if !coarse_ids.is_empty() {
         let coarse_options = crate::native_document::Options {
-            selected_ids: coarse_ids,
+            selected_ids: coarse_ids.clone(),
             ..options.clone()
         };
-        crate::native_saved_scene::extract_in_batches_with_recovery(
+        let mut visited = BTreeSet::new();
+        let coarse = crate::native_saved_scene::extract_in_batches_with_recovery(
             rf,
             &coarse_options,
             1,
             control,
             recovery,
             true,
-            |element| place(element, true),
-        )?;
+            |element| {
+                visited.insert(element.identity.element_id);
+                place(element, true)
+            },
+        );
+        if let Err(error) = coarse {
+            // A cancellation ends the attach as the first pass's does. Any
+            // other failure of this optional pass leaves the first pass's
+            // bodies as they are: the coarse candidates it did not reach keep
+            // their boxes, refused as they were before the pass existed.
+            let cancelled = control.check().is_err()
+                || matches!(
+                    error.downcast_ref::<crate::Error>(),
+                    Some(crate::Error::Cancelled)
+                );
+            if cancelled {
+                return Err(error);
+            }
+        }
+        // A candidate the coarse pass never handed back is refused as it was
+        // at detail 3 (no primitive), not left with no reason.
+        for id in coarse_ids.difference(&visited) {
+            if let Some(indices) = by_id.get(id) {
+                refusals.extend(
+                    indices
+                        .iter()
+                        .map(|index| (*index, SAVED_MESH_NO_MESH.to_string())),
+                );
+            }
+        }
     }
     drop_column_box_quantities(model, &column_volumes);
     shorten_column_box_lengths(model, &column_heights);

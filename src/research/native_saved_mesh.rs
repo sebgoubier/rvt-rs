@@ -3859,11 +3859,20 @@ pub(crate) fn graphics_impl<'a>(
                 // only in the graphics of a file of Revit 2015 to 2022
                 // (`pre2023`, `graphics_pre2023`: no export reads those), under
                 // normal binding 2 only, and only where every stored normal
-                // follows the winding; every other class, binding and release
-                // stays refused.
+                // follows the winding.
+                // FacetedTopology8 derives from FacetedTopology0 itself and adds
+                // the same `m_edgeVisFlagsArr`, not read either (RE-342): its
+                // stored normals under binding 2 are within 0.1 degree of the
+                // winding on 183,078 of 183,078 facets measured. It is read on
+                // every release (the rendered content of Snowdon Towers
+                // Architectural 2026, shrubs and people, is drawn with it),
+                // under binding 2 only and only where every stored normal, one
+                // per facet, follows the winding. Every other class, binding
+                // and release stays refused.
                 let topology_class = topology.class_name.as_str();
                 ensure!(
                     topology_class == "FacetedTopology0"
+                        || topology_class == "FacetedTopology8"
                         || (pre2023 && topology_class == "FacetedTopology9"),
                     "unsupported faceted topology"
                 );
@@ -3883,7 +3892,8 @@ pub(crate) fn graphics_impl<'a>(
                 ensure!(
                     matches!(
                         (topology_class, f["m_normalsFlag"].as_u64()),
-                        ("FacetedTopology0", Some(0)) | ("FacetedTopology9", Some(2))
+                        ("FacetedTopology0", Some(0))
+                            | ("FacetedTopology8" | "FacetedTopology9", Some(2))
                     ),
                     "unsupported normal binding"
                 );
@@ -3902,7 +3912,8 @@ pub(crate) fn graphics_impl<'a>(
                         Ok(t)
                     })
                     .collect::<Result<Vec<_>>>()?;
-                if topology_class == "FacetedTopology9" {
+                if matches!(topology_class, "FacetedTopology8" | "FacetedTopology9") {
+                    // Binding 2: one stored normal per facet, each checked.
                     ensure!(
                         normals_follow_winding(&vertices, &triangles, &normals),
                         "stored normals do not follow the winding"
@@ -5019,6 +5030,135 @@ mod tests {
         assert!(
             ring.contains(&[0., gap]) && !ring.contains(&[0., 0.]),
             "{ring:?}"
+        );
+    }
+
+    /// An element drawing one `GPolyMesh` of one facet (winding +z) on a
+    /// topology of class `class`, its normals bound by `flag`.
+    fn one_facet_mesh(
+        class: &str,
+        flag: u64,
+        normals: serde_json::Value,
+    ) -> crate::native_parameters::ObjectGraph {
+        use crate::graph_value::Fv;
+        use crate::native_parameters::{GraphEdge, GraphObject, ObjectGraph};
+        use serde_json::json;
+        let pointer = |offset: u64, token: u64| json!({"offset": offset, "pointer_token": token, "class_tag": token});
+        let object = |token: u32, class: &str, fields: serde_json::Value| GraphObject {
+            class_tag: token as u16,
+            class_name: class.into(),
+            token,
+            start: 0,
+            fields_end: 0,
+            fields: Fv::from_value(&fields),
+        };
+        let edge = |source: usize, offset: usize, target: usize| GraphEdge {
+            source_object_index: source,
+            pointer_offset: offset,
+            pointer_token: target as u32 + 1,
+            target_object_index: target,
+            target_class_tag: target as u16 + 1,
+        };
+        ObjectGraph {
+            consumed_bytes: 0,
+            objects: vec![
+                object(
+                    1,
+                    "GElement",
+                    json!({"m_GInfo": {"m_flags": 0}, "m_subNodes": [pointer(10, 2)]}),
+                ),
+                object(
+                    2,
+                    "GPolyMesh",
+                    json!({
+                        "m_GInfo": {"m_flags": 0},
+                        "m_interiorGStyleID": {"m_id": -1},
+                        "m_materialID": {"m_id": -1},
+                        "m_pFacetedTopology": pointer(20, 3),
+                    }),
+                ),
+                object(
+                    3,
+                    class,
+                    json!({
+                        "m_commonNormal": [0.0, 0.0, 0.0],
+                        "m_edgeVisFlagsArr": [],
+                        "m_pointsArr": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                        "m_normalsArr": normals,
+                        "m_normalsFlag": flag,
+                        "m_facetsArr": [[0, 1, 2]],
+                    }),
+                ),
+            ],
+            edges: vec![edge(0, 10, 1), edge(1, 20, 2)],
+            lookup: Default::default(),
+        }
+    }
+
+    fn decode(graph: &crate::native_parameters::ObjectGraph) -> super::GraphicsMeshes {
+        super::graphics_impl(graph, &|_| None, 3, false, false, false, false)
+    }
+
+    #[test]
+    fn faceted_topology8_with_normals_following_the_winding_decodes() {
+        let meshes = decode(&one_facet_mesh(
+            "FacetedTopology8",
+            2,
+            serde_json::json!([[0.0, 0.0, 1.0]]),
+        ));
+        assert!(meshes.diagnostics.is_empty(), "{:?}", meshes.diagnostics);
+        assert_eq!(meshes.primitives.len(), 1);
+        assert_eq!(meshes.primitives[0].triangles.len(), 1);
+        assert_eq!(meshes.primitives[0].normals[0], [0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn faceted_topology8_with_a_normal_against_the_winding_is_refused() {
+        let meshes = decode(&one_facet_mesh(
+            "FacetedTopology8",
+            2,
+            serde_json::json!([[0.0, 0.0, -1.0]]),
+        ));
+        assert!(meshes.primitives.is_empty());
+        assert!(
+            meshes
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("stored normals do not follow the winding")),
+            "{:?}",
+            meshes.diagnostics
+        );
+    }
+
+    #[test]
+    fn faceted_topology8_off_binding_2_and_9_after_2022_stay_refused() {
+        let unbound = decode(&one_facet_mesh(
+            "FacetedTopology8",
+            0,
+            serde_json::json!([]),
+        ));
+        assert!(unbound.primitives.is_empty());
+        assert!(
+            unbound
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("unsupported normal binding")),
+            "{:?}",
+            unbound.diagnostics
+        );
+        let later9 = decode(&one_facet_mesh(
+            "FacetedTopology9",
+            2,
+            serde_json::json!([[0.0, 0.0, 1.0]]),
+        ));
+        assert!(later9.primitives.is_empty());
+        assert!(
+            later9
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("unsupported faceted topology")),
+            "{:?}",
+            later9.diagnostics
         );
     }
 }
