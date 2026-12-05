@@ -72,7 +72,7 @@ pub fn select_graphics_with_resolver_at_detail<'a>(
     resolver: &dyn Fn(u64) -> Option<&'a ObjectGraph>,
     detail_level: i64,
 ) -> GraphicsSelection {
-    select_graphics_impl(graph, resolver, detail_level, false, false, false)
+    select_graphics_impl(graph, resolver, detail_level, false, false, false, false)
 }
 /// [`select_graphics_with_resolver_at_detail`] for the graphics of a file of
 /// Revit 2015 to 2022, which no export reads: an `InstanceInfo` with no
@@ -97,6 +97,7 @@ pub fn select_graphics_pre2023_at_detail<'a>(
         detail_level,
         include_hidden,
         include_filtered,
+        false,
         true,
     )
 }
@@ -109,7 +110,7 @@ pub fn select_graphics_including_hidden_at_detail<'a>(
     resolver: &dyn Fn(u64) -> Option<&'a ObjectGraph>,
     detail_level: i64,
 ) -> GraphicsSelection {
-    select_graphics_impl(graph, resolver, detail_level, true, false, false)
+    select_graphics_impl(graph, resolver, detail_level, true, false, false, false)
 }
 /// [`select_graphics_including_hidden_at_detail`], also walking the children
 /// of a filter whose conditions reject the context or are not read, each
@@ -120,14 +121,19 @@ pub fn select_graphics_including_filtered_at_detail<'a>(
     resolver: &dyn Fn(u64) -> Option<&'a ObjectGraph>,
     detail_level: i64,
 ) -> GraphicsSelection {
-    select_graphics_impl(graph, resolver, detail_level, true, true, false)
+    select_graphics_impl(graph, resolver, detail_level, true, true, false, false)
 }
-fn select_graphics_impl<'a>(
+/// The walk behind every `select_graphics*` entry point. `keep_imposter_meshes`
+/// walks the shapes of a filter the `GImposter` rule (RE-300) sets aside, its
+/// `GImposter` and curves still left out: the decoded rendered content (trees,
+/// shrubs, people) a coarse saved mesh draws. Off on every public route.
+pub(crate) fn select_graphics_impl<'a>(
     graph: &'a ObjectGraph,
     resolver: &dyn Fn(u64) -> Option<&'a ObjectGraph>,
     detail_level: i64,
     include_hidden: bool,
     include_filtered: bool,
+    keep_imposter_meshes: bool,
     pre2023: bool,
 ) -> GraphicsSelection {
     let mut walk = Walker {
@@ -143,6 +149,7 @@ fn select_graphics_impl<'a>(
         hidden_depth: 0,
         include_filtered,
         filtered_depth: 0,
+        keep_imposter_meshes,
         pre2023,
     };
     if !(1..=3).contains(&detail_level) {
@@ -219,6 +226,9 @@ struct Walker<'a, 'r> {
     hidden_depth: usize,
     include_filtered: bool,
     filtered_depth: usize,
+    /// Whether a filter of a `GImposter` and the shapes and curves that draw
+    /// it has its shapes walked rather than set aside (RE-300).
+    keep_imposter_meshes: bool,
     /// Whether the graphics are a file of Revit 2015 to 2022's, the only ones
     /// a set `m_bHasScale` is read in (RE-342).
     pre2023: bool,
@@ -319,7 +329,7 @@ impl Walker<'_, '_> {
             // A `GGTag` is a group of one `GPoint`, a point with a test point for
             // selecting it: walked as a group, its point is no surface (RE-401).
             "GElement" | "GGroup" | "GFilter" | "GGTag" => {
-                let children = self.children(index)?;
+                let mut children = self.children(index)?;
                 if obj.class_name == "GFilter" {
                     if children.is_empty() {
                         return Ok(());
@@ -328,7 +338,10 @@ impl Walker<'_, '_> {
                     // rendering asset of scalar properties) with the shape and
                     // lines that draw it, no part of the fixture's body
                     // (RE-300). Only a filter of such leaves is one; any
-                    // other child is walked as before.
+                    // other child is walked as before. Asked to keep its
+                    // shapes (`keep_imposter_meshes`), the walk drops only the
+                    // `GImposter`: the curves are set aside as anywhere else
+                    // and the shapes walked under the filter's conditions.
                     let classes: Vec<&str> = children
                         .iter()
                         .map(|&i| self.graph.objects[i].class_name.as_str())
@@ -351,8 +364,14 @@ impl Walker<'_, '_> {
                             )
                         })
                     {
-                        self.result.excluded_non_surface_branches += 1;
-                        return Ok(());
+                        if !self.keep_imposter_meshes {
+                            self.result.excluded_non_surface_branches += 1;
+                            return Ok(());
+                        }
+                        children.retain(|&i| self.graph.objects[i].class_name != "GImposter");
+                        if children.is_empty() {
+                            return Ok(());
+                        }
                     }
                     // Curves are deliberately outside this surface-only selector.
                     let mut walk = CurveWalk::default();
@@ -839,6 +858,114 @@ mod tests {
                 }
             })
         })
+    }
+
+    /// A light-source shaped filter (RE-300): an element whose one filter
+    /// holds a `GImposter` and a `GPolyMesh` of one triangle, no condition.
+    fn imposter_filter_graph() -> crate::native_parameters::ObjectGraph {
+        use crate::native_parameters::{GraphEdge, GraphObject, ObjectGraph};
+        let pointer = |offset: u64, token: u64, tag: u64| json!({"offset": offset, "pointer_token": token, "class_tag": tag});
+        let object = |tag: u16, class: &str, token: u32, fields: serde_json::Value| GraphObject {
+            class_tag: tag,
+            class_name: class.into(),
+            token,
+            start: 0,
+            fields_end: 0,
+            fields: Fv::from_value(&fields),
+        };
+        let objects = vec![
+            object(
+                1,
+                "GElement",
+                1,
+                json!({"m_GInfo": {"m_flags": 0}, "m_subNodes": [pointer(10, 2, 2)]}),
+            ),
+            object(
+                2,
+                "GFilter",
+                2,
+                json!({
+                    "m_GInfo": {"m_flags": 0},
+                    "m_subNodes": [pointer(20, 3, 3), pointer(21, 4, 4)],
+                    "m_oConditions": [],
+                }),
+            ),
+            object(3, "GImposter", 3, json!({"m_GInfo": {"m_flags": 0}})),
+            object(
+                4,
+                "GPolyMesh",
+                4,
+                json!({
+                    "m_GInfo": {"m_flags": 0},
+                    "m_interiorGStyleID": {"m_id": -1},
+                    "m_materialID": {"m_id": -1},
+                    "m_pFacetedTopology": pointer(40, 5, 5),
+                }),
+            ),
+            object(
+                5,
+                "FacetedTopology0",
+                5,
+                json!({
+                    "m_pointsArr": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                    "m_normalsArr": [],
+                    "m_normalsFlag": 0,
+                    "m_facetsArr": [[0, 1, 2]],
+                }),
+            ),
+        ];
+        let edge = |source: usize, offset: usize, target: usize| GraphEdge {
+            source_object_index: source,
+            pointer_offset: offset,
+            pointer_token: target as u32 + 1,
+            target_object_index: target,
+            target_class_tag: target as u16 + 1,
+        };
+        ObjectGraph {
+            consumed_bytes: 0,
+            objects,
+            edges: vec![
+                edge(0, 10, 1),
+                edge(1, 20, 2),
+                edge(1, 21, 3),
+                edge(3, 40, 4),
+            ],
+            lookup: Default::default(),
+        }
+    }
+
+    #[test]
+    fn imposter_filter_skipped_by_default() {
+        let graph = imposter_filter_graph();
+        let meshes = crate::native_saved_mesh::graphics_impl(
+            &graph,
+            &|_| None,
+            3,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(meshes.diagnostics.is_empty(), "{:?}", meshes.diagnostics);
+        assert_eq!(meshes.primitives.len(), 0);
+        assert_eq!(meshes.excluded_non_surface_branches, 1);
+    }
+
+    #[test]
+    fn imposter_filter_keeps_polymesh_when_asked() {
+        let graph = imposter_filter_graph();
+        let meshes = crate::native_saved_mesh::graphics_impl(
+            &graph,
+            &|_| None,
+            3,
+            false,
+            false,
+            true,
+            false,
+        );
+        assert!(meshes.diagnostics.is_empty(), "{:?}", meshes.diagnostics);
+        assert_eq!(meshes.primitives.len(), 1);
+        assert_eq!(meshes.primitives[0].triangles.len(), 1);
     }
 
     #[test]

@@ -1087,4 +1087,17 @@ mod tests {
         assert!(!fidelity.rendered_content_coarse);
         assert!(!fidelity.part_materials_all);
     }
+
+    #[test]
+    fn viewer_fidelity_reads_rendered_content_coarse() {
+        let viewer = SavedMeshFidelity::viewer();
+        assert!(viewer.rendered_content_coarse);
+        assert_eq!(
+            SavedMeshFidelity {
+                rendered_content_coarse: false,
+                ..viewer
+            },
+            SavedMeshFidelity::default()
+        );
+    }
 }

@@ -3679,7 +3679,7 @@ pub fn graphics_with_resolver_at_detail<'a>(
     resolver: &dyn Fn(u64) -> Option<&'a ObjectGraph>,
     detail_level: i64,
 ) -> GraphicsMeshes {
-    graphics_impl(g, resolver, detail_level, false, false, false)
+    graphics_impl(g, resolver, detail_level, false, false, false, false)
 }
 /// [`graphics_with_resolver_at_detail`] for the graphics of a file of Revit
 /// 2015 to 2022, the releases no export reads saved graphics of: a
@@ -3706,6 +3706,7 @@ pub fn graphics_pre2023<'a>(
         detail_level,
         include_hidden,
         include_filtered,
+        false,
         true,
     )
 }
@@ -3717,7 +3718,7 @@ pub fn graphics_including_hidden<'a>(
     resolver: &dyn Fn(u64) -> Option<&'a ObjectGraph>,
     detail_level: i64,
 ) -> GraphicsMeshes {
-    graphics_impl(g, resolver, detail_level, true, false, false)
+    graphics_impl(g, resolver, detail_level, true, false, false, false)
 }
 /// [`graphics_including_hidden`], also decoding the children of a filter
 /// whose conditions reject the context or are not read; each [`Primitive`]
@@ -3727,43 +3728,29 @@ pub fn graphics_including_filtered<'a>(
     resolver: &dyn Fn(u64) -> Option<&'a ObjectGraph>,
     detail_level: i64,
 ) -> GraphicsMeshes {
-    graphics_impl(g, resolver, detail_level, true, true, false)
+    graphics_impl(g, resolver, detail_level, true, true, false, false)
 }
-fn graphics_impl<'a>(
+/// The decoder behind every `graphics*` entry point. `include_filtered`
+/// implies `include_hidden`, as on each route; `keep_imposter_meshes` is as in
+/// [`crate::native_graphics_traversal::select_graphics_impl`].
+pub(crate) fn graphics_impl<'a>(
     g: &'a ObjectGraph,
     resolver: &dyn Fn(u64) -> Option<&'a ObjectGraph>,
     detail_level: i64,
     include_hidden: bool,
     include_filtered: bool,
+    keep_imposter_meshes: bool,
     pre2023: bool,
 ) -> GraphicsMeshes {
-    let selection = if pre2023 {
-        crate::native_graphics_traversal::select_graphics_pre2023_at_detail(
-            g,
-            resolver,
-            detail_level,
-            include_hidden || include_filtered,
-            include_filtered,
-        )
-    } else if include_filtered {
-        crate::native_graphics_traversal::select_graphics_including_filtered_at_detail(
-            g,
-            resolver,
-            detail_level,
-        )
-    } else if include_hidden {
-        crate::native_graphics_traversal::select_graphics_including_hidden_at_detail(
-            g,
-            resolver,
-            detail_level,
-        )
-    } else {
-        crate::native_graphics_traversal::select_graphics_with_resolver_at_detail(
-            g,
-            resolver,
-            detail_level,
-        )
-    };
+    let selection = crate::native_graphics_traversal::select_graphics_impl(
+        g,
+        resolver,
+        detail_level,
+        include_hidden || include_filtered,
+        include_filtered,
+        keep_imposter_meshes,
+        pre2023,
+    );
     let mut out = GraphicsMeshes {
         diagnostics: selection
             .diagnostics
