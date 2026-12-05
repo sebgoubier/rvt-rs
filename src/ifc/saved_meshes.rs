@@ -307,16 +307,63 @@ fn local_mesh(
 /// Releases on which a saved part's render style is read as a material's
 /// ElementId (#2112): 2024, the release of the BIM4LCA files that measured it
 /// (42,020 of the office's 42,068 door, window and light parts).
-const PART_STYLE_REVIT_VERSIONS: &[u32] = &[2024];
+const DEFAULT_PART_STYLE_RELEASES: &[u32] = &[2024];
+
+/// What the Saved mesh pass reads beyond what upstream measured on public
+/// files. The default is upstream's behaviour, byte for byte; each switch is
+/// off (or at its measured value) until a front end asks for it, so a
+/// consumer that wants more fidelity opts in without changing the others'
+/// output. [`SavedMeshFidelity::viewer`] is what the web viewer asks for.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct SavedMeshFidelity {
+    /// Keep the rendered content of a coarse-detail graph (filled in by a
+    /// later change; no effect yet).
+    pub rendered_content_coarse: bool,
+    /// Style every saved part by its own material, not only the parts of the
+    /// releases in `part_style_releases` (no effect yet).
+    pub part_materials_all: bool,
+    /// Releases on which a saved part's render style is read as a material's
+    /// ElementId. Defaults to the one release that measured it.
+    pub part_style_releases: Vec<u32>,
+    /// Coverage (0 to 1, on each axis) above which a partly decoded mesh
+    /// replaces the box; `None` keeps the box whenever the mesh is partial
+    /// (no effect yet).
+    pub accept_partial_coverage: Option<f64>,
+}
+
+impl Default for SavedMeshFidelity {
+    fn default() -> Self {
+        Self {
+            rendered_content_coarse: false,
+            part_materials_all: false,
+            part_style_releases: DEFAULT_PART_STYLE_RELEASES.to_vec(),
+            accept_partial_coverage: None,
+        }
+    }
+}
+
+impl SavedMeshFidelity {
+    /// The settings the viewer's reader enables. Filled in as each switch
+    /// gains an effect; for now it equals the default.
+    #[must_use]
+    pub fn viewer() -> Self {
+        Self::default()
+    }
+}
 
 /// Each material's index in the model's materials, by its ElementId, where the
 /// model holds a material of that name whose colour it read (#2112), as the glTF
 /// writer takes a type's one material only where its colour was read.
-fn part_style_materials(rf: &mut crate::RevitFile, model: &IfcModel) -> BTreeMap<i64, usize> {
+fn part_style_materials(
+    rf: &mut crate::RevitFile,
+    model: &IfcModel,
+    fidelity: &SavedMeshFidelity,
+) -> BTreeMap<i64, usize> {
     let Some(release) = model
         .global_ids
         .revit_version
-        .filter(|release| PART_STYLE_REVIT_VERSIONS.contains(release))
+        .filter(|release| fidelity.part_style_releases.contains(release))
     else {
         return BTreeMap::new();
     };
@@ -492,7 +539,28 @@ pub fn attach_scoped_with_limits_and_control(
     limits: SavedMeshLimits,
     control: &crate::control::WalkerControl,
 ) -> anyhow::Result<SavedMeshReport> {
-    attach_impl(rf, model, scope, limits, None, control)
+    attach_impl(
+        rf,
+        model,
+        scope,
+        limits,
+        None,
+        &SavedMeshFidelity::default(),
+        control,
+    )
+}
+
+/// Same as [`attach_scoped_with_limits_and_control`], with the fidelity
+/// switches of [`SavedMeshFidelity`].
+pub fn attach_scoped_with_fidelity_and_control(
+    rf: &mut crate::RevitFile,
+    model: &mut IfcModel,
+    scope: SavedMeshScope,
+    limits: SavedMeshLimits,
+    fidelity: &SavedMeshFidelity,
+    control: &crate::control::WalkerControl,
+) -> anyhow::Result<SavedMeshReport> {
+    attach_impl(rf, model, scope, limits, None, fidelity, control)
 }
 
 /// Attach Saved meshes with an explicit experimental recovery policy.
@@ -512,7 +580,15 @@ pub fn attach_scoped_with_limits_recovery_and_control(
     recovery: SavedMeshRecovery,
     control: &crate::control::WalkerControl,
 ) -> anyhow::Result<SavedMeshReport> {
-    attach_impl(rf, model, scope, limits, Some(recovery), control)
+    attach_impl(
+        rf,
+        model,
+        scope,
+        limits,
+        Some(recovery),
+        &SavedMeshFidelity::default(),
+        control,
+    )
 }
 
 fn attach_impl(
@@ -521,6 +597,7 @@ fn attach_impl(
     scope: SavedMeshScope,
     limits: SavedMeshLimits,
     recovery: Option<SavedMeshRecovery>,
+    fidelity: &SavedMeshFidelity,
     control: &crate::control::WalkerControl,
 ) -> anyhow::Result<SavedMeshReport> {
     let mut report = SavedMeshReport::default();
@@ -757,7 +834,7 @@ fn attach_impl(
     let mut seen: BTreeSet<u64> = BTreeSet::new();
     // #2112: each saved part's render style is a material's ElementId; its
     // transparency is that material's, as the model read it by name.
-    let style_materials = part_style_materials(rf, model);
+    let style_materials = part_style_materials(rf, model, fidelity);
     let part_material_info = model.materials.clone();
     let mut part_runs: Vec<(usize, Vec<super::PartRun>)> = Vec::new();
     // Each element is taken as it is meshed and its decoded graphs freed with
