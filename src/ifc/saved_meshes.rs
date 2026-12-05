@@ -64,9 +64,9 @@ use super::export_content::{
     INSTANCE_TURNED_BODY_SOURCE, RECORD_BBOX_BODY_SOURCE, SAVED_MESH_ELEMENT_ID_SHARED,
     SAVED_MESH_NO_GRAPHICS, SAVED_MESH_NO_MESH, SAVED_MESH_NO_TRIANGLES,
     SAVED_MESH_NOT_CANDIDATE_PREFIX, SAVED_MESH_NOT_OFFERED_PREFIX, SAVED_MESH_PARTIAL_PREFIX,
-    SAVED_MESH_REFUSAL_PROPERTY, SLAB_SHAPE_REFUSAL_PROPERTY, SPACE_OUTLINE_SAVED_MESH,
-    SPACE_OUTLINE_SOURCE_PROPERTY, WALL_BASE_SOURCE_PROPERTY, WALL_TOP_SLOPED_BODY_HEIGHT_SOURCE,
-    WALL_TOP_STEPPED_BODY_HEIGHT_SOURCE,
+    SAVED_MESH_PARTIAL_PROPERTY, SAVED_MESH_REFUSAL_PROPERTY, SLAB_SHAPE_REFUSAL_PROPERTY,
+    SPACE_OUTLINE_SAVED_MESH, SPACE_OUTLINE_SOURCE_PROPERTY, WALL_BASE_SOURCE_PROPERTY,
+    WALL_TOP_SLOPED_BODY_HEIGHT_SOURCE, WALL_TOP_STEPPED_BODY_HEIGHT_SOURCE,
 };
 use super::mesh_volume::{
     BeamQuantities, ColumnQuantities, MESH_LENGTH_REACH, Placed, Prism, all_faces_flat,
@@ -83,6 +83,10 @@ use std::num::NonZeroUsize;
 
 /// `BodySource` of a body drawn from the element's saved graphics.
 pub const SAVED_MESH_BODY_SOURCE: &str = "saved_graphics_mesh";
+/// `BodySource` of a body drawn from a saved mesh some faces of which did not
+/// decode, accepted because it covers the element's box (RE-224 relaxed by
+/// `SavedMeshFidelity::accept_partial_coverage`).
+pub const SAVED_MESH_PARTIAL_BODY_SOURCE: &str = "saved_graphics_mesh_partial";
 /// The property naming the detail level a saved-mesh body was read at, set
 /// only on a body read below the export's level 3.
 pub const SAVED_MESH_DETAIL_PROPERTY: &str = "SavedMeshDetail";
@@ -128,6 +132,9 @@ pub struct SavedMeshReport {
     /// Of those, elements keeping their box because part of their saved
     /// graphics did not decode (RE-224) or is outside the measured category (RE-443).
     pub partial: usize,
+    /// Of those that would have been `partial`, elements drawn from their
+    /// partly decoded mesh because it covers their box (`accept_partial_coverage`).
+    pub partial_accepted: usize,
     /// Triangles written in all.
     pub triangles: usize,
     /// Walls that embed a curtain wall, drawn as plain or stepped extrusions with nothing
@@ -142,6 +149,68 @@ pub struct SavedMeshReport {
     /// Why the walls' native records were not read, where they were not: no
     /// wall that embeds a curtain wall is then drawn from its mesh.
     pub embed_error: Option<String>,
+}
+
+/// Whether a mesh spanning `mesh_min..mesh_max` covers at least `ratio` of the
+/// box `box_min..box_max` on every axis. An axis on which the box has no extent
+/// is ignored.
+fn covers_box(
+    mesh_min: [f64; 3],
+    mesh_max: [f64; 3],
+    box_min: [f64; 3],
+    box_max: [f64; 3],
+    ratio: f64,
+) -> bool {
+    (0..3).all(|axis| {
+        let wanted = box_max[axis] - box_min[axis];
+        wanted <= 0.0 || mesh_max[axis] - mesh_min[axis] >= ratio * wanted
+    })
+}
+
+/// The extents of `vertices` as `(min, max)`; None where there is none.
+fn vertex_bounds(vertices: &[[f64; 3]]) -> Option<([f64; 3], [f64; 3])> {
+    let first = *vertices.first()?;
+    Some(
+        vertices
+            .iter()
+            .fold((first, first), |(mut low, mut high), v| {
+                for axis in 0..3 {
+                    low[axis] = low[axis].min(v[axis]);
+                    high[axis] = high[axis].max(v[axis]);
+                }
+                (low, high)
+            }),
+    )
+}
+
+/// Whether the partial mesh `primitives` covers the box body of `entity` by
+/// `ratio` on each axis, both in the element's local frame. The box is the
+/// element's rectangular extrusion; no such box means no coverage.
+fn partial_covers_box(entity: &IfcEntity, primitives: &[Primitive], ratio: f64) -> bool {
+    let IfcEntity::BuildingElement {
+        location_feet: Some(origin),
+        rotation_radians,
+        extrusion: Some(extrusion),
+        ..
+    } = entity
+    else {
+        return false;
+    };
+    if extrusion.profile_override.is_some() {
+        return false;
+    }
+    let (vertices, _) = local_mesh(primitives, *origin, *rotation_radians);
+    let Some((low, high)) = vertex_bounds(&vertices) else {
+        return false;
+    };
+    let (half_x, half_y) = (extrusion.width_feet / 2.0, extrusion.depth_feet / 2.0);
+    covers_box(
+        low,
+        high,
+        [-half_x, -half_y, 0.0],
+        [half_x, half_y, extrusion.height_feet],
+        ratio,
+    )
 }
 
 /// Whether some face or branch of `meshes` did not decode (RE-224): on the
@@ -363,6 +432,7 @@ impl SavedMeshFidelity {
             rendered_content_coarse: true,
             part_materials_all: true,
             part_style_releases: vec![2024, 2026],
+            accept_partial_coverage: Some(0.8),
             ..Self::default()
         }
     }
@@ -1037,10 +1107,19 @@ fn attach_impl(
             ));
             return Ok(());
         }
+        // A partial mesh that covers the element's box is drawn as a whole
+        // one is, and says why it was partial rather than refused.
+        let mut accepted_partial = None;
         if let Some(partial) = partial {
-            report.partial += 1;
-            refusals.push((*index, partial));
-            return Ok(());
+            let covers = fidelity.accept_partial_coverage.is_some_and(|ratio| {
+                partial_covers_box(&model.entities[*index], primitives, ratio)
+            });
+            if !covers {
+                report.partial += 1;
+                refusals.push((*index, partial));
+                return Ok(());
+            }
+            accepted_partial = Some(partial);
         }
         let IfcEntity::BuildingElement {
             ifc_type,
@@ -1146,6 +1225,9 @@ fn attach_impl(
             .filter(|_| ifc_type.eq_ignore_ascii_case("IFCCOLUMN"))
             .and_then(|_| column_quantities(&vertices, &triangles));
         report.replaced += 1;
+        if accepted_partial.is_some() {
+            report.partial_accepted += 1;
+        }
         report.triangles += triangles.len();
         *solid_shape = Some(SolidShape::TriangulatedFaceSet {
             vertices_feet: vertices,
@@ -1174,7 +1256,12 @@ fn attach_impl(
         }
         for property in &mut set.properties {
             if property.name == "BodySource" {
-                property.value = PropertyValue::Text(SAVED_MESH_BODY_SOURCE.into());
+                let source = if accepted_partial.is_some() {
+                    SAVED_MESH_PARTIAL_BODY_SOURCE
+                } else {
+                    SAVED_MESH_BODY_SOURCE
+                };
+                property.value = PropertyValue::Text(source.into());
             } else if property.name == SPACE_OUTLINE_SOURCE_PROPERTY {
                 property.value = PropertyValue::Text(SPACE_OUTLINE_SAVED_MESH.into());
             } else if property.name == "ProfileResolved" {
@@ -1193,6 +1280,14 @@ fn attach_impl(
                     | SAVED_MESH_DETAIL_PROPERTY
             )
         });
+        if let Some(reason) = accepted_partial {
+            set.properties
+                .retain(|property| property.name != SAVED_MESH_REFUSAL_PROPERTY);
+            set.properties.push(Property {
+                name: SAVED_MESH_PARTIAL_PROPERTY.into(),
+                value: PropertyValue::Text(reason),
+            });
+        }
         if coarse {
             set.properties.push(Property {
                 name: SAVED_MESH_DETAIL_PROPERTY.into(),
@@ -2945,6 +3040,45 @@ fn raise_embed_host(
 mod tests {
     use super::*;
 
+    #[test]
+    fn covers_box_whole_mesh() {
+        let max = [10.0, 4.0, 3.0];
+        assert!(covers_box([0.0; 3], max, [0.0; 3], max, 0.8));
+    }
+
+    #[test]
+    fn covers_box_at_85_percent_on_every_axis() {
+        assert!(covers_box(
+            [0.0; 3],
+            [8.5, 3.4, 2.55],
+            [0.0; 3],
+            [10.0, 4.0, 3.0],
+            0.8
+        ));
+    }
+
+    #[test]
+    fn covers_box_refuses_a_flat_panel_of_a_piece_of_furniture() {
+        assert!(!covers_box(
+            [0.0; 3],
+            [8.5, 3.4, 0.3],
+            [0.0; 3],
+            [10.0, 4.0, 3.0],
+            0.8
+        ));
+    }
+
+    #[test]
+    fn covers_box_ignores_an_axis_where_the_box_is_flat() {
+        assert!(covers_box(
+            [0.0; 3],
+            [10.0, 4.0, 0.2],
+            [0.0; 3],
+            [10.0, 4.0, 0.0],
+            0.8
+        ));
+    }
+
     fn primitive(render_style_id: i64) -> Primitive {
         Primitive {
             source_owner_id: None,
@@ -2974,7 +3108,10 @@ mod tests {
         let styles = BTreeMap::from([(10, 0), (11, 1)]);
         let primitives = [primitive(10), primitive(11)];
         let runs = part_material_runs(&primitives, &styles, &materials, true).unwrap();
-        let named: Vec<_> = runs.iter().map(|r| (r.triangles, r.material_index)).collect();
+        let named: Vec<_> = runs
+            .iter()
+            .map(|r| (r.triangles, r.material_index))
+            .collect();
         assert_eq!(named, [(1, Some(0)), (1, Some(1))]);
     }
 

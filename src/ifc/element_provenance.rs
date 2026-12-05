@@ -968,7 +968,8 @@ fn body_readers(body: &str) -> &'static [&'static str] {
         super::family_extrusions::FAMILY_EXTRUSION_BODY_SOURCE => {
             &[SELECTED_FRAME_READER, "instance_transform", "family_forms"]
         }
-        super::saved_meshes::SAVED_MESH_BODY_SOURCE => &["saved_graphics"],
+        super::saved_meshes::SAVED_MESH_BODY_SOURCE
+        | super::saved_meshes::SAVED_MESH_PARTIAL_BODY_SOURCE => &["saved_graphics"],
         ec::SPIRAL_RUN_BODY_SOURCE => &["native_run", "native_run_type"],
         ec::STAIR_RUN_BODY_SOURCE => &[
             "stair_run_lines",

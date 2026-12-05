@@ -5555,6 +5555,12 @@ pub const SLAB_SHAPE_REFUSAL_PROPERTY: &str = "SlabShapeRefusal";
 /// [`SAVED_MESH_NOT_OFFERED_PREFIX`] and why no pass ran.
 pub const SAVED_MESH_REFUSAL_PROPERTY: &str = "SavedMeshRefusal";
 
+/// The property of a body drawn from a saved mesh that did not decode whole but
+/// covers the element's box (see `SavedMeshFidelity::accept_partial_coverage`):
+/// the decoder diagnostics that left it partial, as [`SAVED_MESH_REFUSAL_PROPERTY`]
+/// would have said them. An accepted partial has no refusal.
+pub const SAVED_MESH_PARTIAL_PROPERTY: &str = "SavedMeshPartial";
+
 /// [`SAVED_MESH_REFUSAL_PROPERTY`] of an element the file holds no saved
 /// graphics for.
 pub const SAVED_MESH_NO_GRAPHICS: &str = "no_saved_graphics";

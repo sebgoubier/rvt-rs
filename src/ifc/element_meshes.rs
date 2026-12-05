@@ -38,6 +38,10 @@ pub enum GeometrySource {
     /// Drawn from the mesh Revit saved for the element's display
     /// (`BodySource` [`super::saved_meshes::SAVED_MESH_BODY_SOURCE`]).
     SavedMesh,
+    /// Drawn from a saved mesh some faces of which did not decode, accepted
+    /// because it covers the element's box (`BodySource`
+    /// [`super::saved_meshes::SAVED_MESH_PARTIAL_BODY_SOURCE`]).
+    SavedMeshPartial,
     /// An extrusion: a profile pushed along a direction, or a compound of
     /// extrusions only (a family's extrusions, a wall, a slab, a plain box
     /// that is not the record's bounding box).
@@ -464,6 +468,9 @@ fn geometry_source(entity: &IfcEntity, body: Option<Body<'_>>) -> GeometrySource
     }
     match source {
         Some(super::saved_meshes::SAVED_MESH_BODY_SOURCE) => return GeometrySource::SavedMesh,
+        Some(super::saved_meshes::SAVED_MESH_PARTIAL_BODY_SOURCE) => {
+            return GeometrySource::SavedMeshPartial;
+        }
         // As the export diagnostics count `bounding_box_bodies`: a beam drawn
         // as its record box along its line (RE-328) is still the record box.
         Some(
@@ -755,4 +762,46 @@ pub(crate) fn order_by_material(
     }
     mesh.triangles = triangles;
     spans
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ifc::entities::{Property, PropertySet, PropertyValue};
+
+    fn element_with_source(source: &str) -> IfcEntity {
+        IfcEntity::BuildingElement {
+            ifc_type: "IFCFURNISHINGELEMENT".into(),
+            name: "x".into(),
+            type_guid: None,
+            predefined_type: None,
+            storey_index: None,
+            material_index: None,
+            property_set: Some(PropertySet {
+                name: "p".into(),
+                properties: vec![Property {
+                    name: "BodySource".into(),
+                    value: PropertyValue::Text(source.into()),
+                }],
+            }),
+            location_feet: None,
+            rotation_radians: None,
+            extrusion: None,
+            host_element_index: None,
+            material_layer_set_index: None,
+            material_profile_set_index: None,
+            solid_shape: None,
+            representation_map_index: None,
+        }
+    }
+
+    #[test]
+    fn geometry_source_partial() {
+        let entity =
+            element_with_source(super::super::saved_meshes::SAVED_MESH_PARTIAL_BODY_SOURCE);
+        assert_eq!(
+            geometry_source(&entity, None),
+            GeometrySource::SavedMeshPartial
+        );
+    }
 }
