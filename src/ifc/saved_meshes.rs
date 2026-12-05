@@ -409,6 +409,12 @@ pub struct SavedMeshFidelity {
     /// replaces the box; `None` keeps the box whenever the mesh is partial
     /// (no effect yet).
     pub accept_partial_coverage: Option<f64>,
+    /// Mesh the faces on a `HermiteSurf` with the fork's reader (RE-460),
+    /// with the strict trim joins only (not the relaxed ones of
+    /// `SavedMeshRecovery::SharedBoundary`), each face in at most
+    /// `HERMITE_MAX_TRIANGLES_PER_FACE` (2,048) triangles. Off, such a face is
+    /// refused as an unsupported surface, as upstream does.
+    pub hermite_surfaces: bool,
 }
 
 impl Default for SavedMeshFidelity {
@@ -418,6 +424,7 @@ impl Default for SavedMeshFidelity {
             part_materials_all: false,
             part_style_releases: DEFAULT_PART_STYLE_RELEASES.to_vec(),
             accept_partial_coverage: None,
+            hermite_surfaces: false,
         }
     }
 }
@@ -433,7 +440,7 @@ impl SavedMeshFidelity {
             part_materials_all: true,
             part_style_releases: vec![2024, 2026],
             accept_partial_coverage: Some(0.8),
-            ..Self::default()
+            hermite_surfaces: true,
         }
     }
 }
@@ -1306,6 +1313,7 @@ fn attach_impl(
         control,
         recovery,
         false,
+        fidelity.hermite_surfaces,
         |element| place(element, false),
     )?;
     let coarse_ids = coarse_retry.take();
@@ -1322,6 +1330,7 @@ fn attach_impl(
             control,
             recovery,
             true,
+            fidelity.hermite_surfaces,
             |element| {
                 visited.insert(element.identity.element_id);
                 place(element, true)

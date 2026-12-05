@@ -2465,13 +2465,26 @@ fn plane_regions_tile(
 }
 /// Returns no mesh for a face with no trimming boundary (an auxiliary surface).
 pub fn face(g: &ObjectGraph, fi: usize) -> Result<Option<FaceMesh>> {
-    face_indexed(g, &PointerIndex::new(g), fi, None)
+    face_indexed(g, &PointerIndex::new(g), fi, HermiteFaces::Refused)
+}
+/// How [`face_indexed`] takes a face on a `HermiteSurf` (RE-460).
+enum HermiteFaces<'a> {
+    /// Refused as an unsupported surface: upstream's default.
+    Refused,
+    /// The research route of `RVT_2085_HERMITE_RECOVERY` or
+    /// `SavedMeshRecovery::SharedBoundary`: whether a face's perimeter was
+    /// repaired is noted in the slot, for the owner's repair scope (#2085).
+    Recovery(&'a mut Option<bool>),
+    /// The viewer's route (`SavedMeshFidelity::hermite_surfaces`): the reader
+    /// with the strict joins only, each face in at most
+    /// [`crate::native_parametric_mesh::HERMITE_MAX_TRIANGLES_PER_FACE`] triangles.
+    Bounded,
 }
 fn face_indexed(
     g: &ObjectGraph,
     index: &PointerIndex<'_>,
     fi: usize,
-    hermite_perimeter: Option<&mut Option<bool>>,
+    hermite: HermiteFaces<'_>,
 ) -> Result<Option<FaceMesh>> {
     let f = g.objects.get(fi).context("face index")?;
     ensure!(f.class_name == "Face", "not Face");
@@ -2492,12 +2505,26 @@ fn face_indexed(
             CylinderTessellationProfile::default(),
         )?));
     }
-    // `HermiteSurf` (RE-460) is routed only behind `RVT_2085_HERMITE_RECOVERY`, as its
-    // bodies are measured against Revit's exports on the contributor's family alone (#2085).
-    if let Some(evidence) = hermite_perimeter.filter(|_| p.class_name == "HermiteSurf") {
-        let (mesh, repaired) = crate::native_parametric_mesh::face_with_perimeter_evidence(g, fi)?;
-        *evidence = Some(evidence.unwrap_or(false) || repaired);
-        return Ok(Some(mesh));
+    // `HermiteSurf` (RE-460) is routed behind `RVT_2085_HERMITE_RECOVERY`, as its
+    // bodies are measured against Revit's exports on the contributor's family alone (#2085),
+    // or for the viewer, which asks for it, with the strict joins and a bounded density.
+    if p.class_name == "HermiteSurf" {
+        match hermite {
+            HermiteFaces::Refused => {}
+            HermiteFaces::Recovery(evidence) => {
+                let (mesh, repaired) =
+                    crate::native_parametric_mesh::face_with_perimeter_evidence(g, fi)?;
+                *evidence = Some(evidence.unwrap_or(false) || repaired);
+                return Ok(Some(mesh));
+            }
+            HermiteFaces::Bounded => {
+                return Ok(Some(crate::native_parametric_mesh::hermite_face_within(
+                    g,
+                    fi,
+                    crate::native_parametric_mesh::HERMITE_MAX_TRIANGLES_PER_FACE,
+                )?));
+            }
+        }
     }
     if matches!(p.class_name.as_str(), "SurfRev" | "RuledSurf" | "ConeSurf") {
         return Ok(Some(crate::native_parametric_mesh::face(g, fi)?));
@@ -3679,7 +3706,7 @@ pub fn graphics_with_resolver_at_detail<'a>(
     resolver: &dyn Fn(u64) -> Option<&'a ObjectGraph>,
     detail_level: i64,
 ) -> GraphicsMeshes {
-    graphics_impl(g, resolver, detail_level, false, false, false, false)
+    graphics_impl(g, resolver, detail_level, false, false, false, false, false)
 }
 /// [`graphics_with_resolver_at_detail`] for the graphics of a file of Revit
 /// 2015 to 2022, the releases no export reads saved graphics of: a
@@ -3708,6 +3735,7 @@ pub fn graphics_pre2023<'a>(
         include_filtered,
         false,
         true,
+        false,
     )
 }
 /// [`graphics_with_resolver_at_detail`], also decoding the branches whose
@@ -3718,7 +3746,7 @@ pub fn graphics_including_hidden<'a>(
     resolver: &dyn Fn(u64) -> Option<&'a ObjectGraph>,
     detail_level: i64,
 ) -> GraphicsMeshes {
-    graphics_impl(g, resolver, detail_level, true, false, false, false)
+    graphics_impl(g, resolver, detail_level, true, false, false, false, false)
 }
 /// [`graphics_including_hidden`], also decoding the children of a filter
 /// whose conditions reject the context or are not read; each [`Primitive`]
@@ -3728,11 +3756,14 @@ pub fn graphics_including_filtered<'a>(
     resolver: &dyn Fn(u64) -> Option<&'a ObjectGraph>,
     detail_level: i64,
 ) -> GraphicsMeshes {
-    graphics_impl(g, resolver, detail_level, true, true, false, false)
+    graphics_impl(g, resolver, detail_level, true, true, false, false, false)
 }
 /// The decoder behind every `graphics*` entry point. `include_filtered`
 /// implies `include_hidden`, as on each route; `keep_imposter_meshes` is as in
-/// [`crate::native_graphics_traversal::select_graphics_impl`].
+/// [`crate::native_graphics_traversal::select_graphics_impl`]; `hermite_surfaces`
+/// meshes the faces on a `HermiteSurf` for the viewer, with the strict joins and
+/// a bounded density (`SavedMeshFidelity::hermite_surfaces`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn graphics_impl<'a>(
     g: &'a ObjectGraph,
     resolver: &dyn Fn(u64) -> Option<&'a ObjectGraph>,
@@ -3741,6 +3772,7 @@ pub(crate) fn graphics_impl<'a>(
     include_filtered: bool,
     keep_imposter_meshes: bool,
     pre2023: bool,
+    hermite_surfaces: bool,
 ) -> GraphicsMeshes {
     let selection = crate::native_graphics_traversal::select_graphics_impl(
         g,
@@ -3796,12 +3828,16 @@ pub(crate) fn graphics_impl<'a>(
                     .context("geometry faces")?
                 {
                     let fi = index.resolve(oi, ptr)?.context("null geometry face")?;
-                    match face_indexed(
-                        g,
-                        index,
-                        fi,
-                        recover_hermite.then_some(&mut hermite_perimeter),
-                    )? {
+                    // The research recovery, where it is on, keeps its own route
+                    // and repair scope; the viewer's switch never turns it on.
+                    let hermite = if recover_hermite {
+                        HermiteFaces::Recovery(&mut hermite_perimeter)
+                    } else if hermite_surfaces {
+                        HermiteFaces::Bounded
+                    } else {
+                        HermiteFaces::Refused
+                    };
+                    match face_indexed(g, index, fi, hermite)? {
                         Some(m) => {
                             let face = &g.objects[fi];
                             if let Some(si) = index.resolve(fi, &face.fields["m_pSurf"])? {
@@ -5096,7 +5132,7 @@ mod tests {
     }
 
     fn decode(graph: &crate::native_parameters::ObjectGraph) -> super::GraphicsMeshes {
-        super::graphics_impl(graph, &|_| None, 3, false, false, false, false)
+        super::graphics_impl(graph, &|_| None, 3, false, false, false, false, false)
     }
 
     #[test]
@@ -5160,5 +5196,210 @@ mod tests {
             "{:?}",
             later9.diagnostics
         );
+    }
+
+    // A generated graph of one `Geometry` holding one face on a one-patch
+    // `HermiteSurf` over the unit square, bounded by its four sides; the side
+    // `u = 1` is cut at `v = 0.5` and resumes at `0.5 + gap` (RE-460, #2085).
+    // Every node's tangents are `[1, 0, slope]` and `[0, 1, slope]`, so a larger
+    // `slope` bends the patch and asks a finer grid.
+    fn hermite_face_graph(gap: f64, slope: f64) -> crate::native_parameters::ObjectGraph {
+        use serde_json::{Value, json};
+        const FACE: usize = 1;
+        const SURFACE: usize = 2;
+        const RING: usize = 3;
+        const FIRST: usize = 4;
+        let reference = |index: Option<usize>| json!({"pointer_token": index.map_or(0, |i| i + 1), "offset": 0});
+        let side = |successor: usize, from: [f64; 2], to: [f64; 2]| -> Value {
+            let point = |uv: [f64; 2]| json!({"uv": [uv, [0., 0.]]});
+            json!({
+                "m_pFace": [reference(Some(FACE)), reference(None)],
+                "m_next": [reference(Some(successor)), reference(None)],
+                "m_firstAndLastEdgePnts": [point(from), point(to)],
+                "m_interiorEdgePnts": [],
+            })
+        };
+        let nodes: Vec<Value> = [0., 1.]
+            .iter()
+            .flat_map(|&y| {
+                [0., 1.].map(move |x| {
+                    json!({
+                        "m_iPoint": [x, y, 0.],
+                        "m_iTangent": [[1., 0., slope], [0., 1., slope]],
+                        "m_iMixedDer": [0., 0., 0.],
+                    })
+                })
+            })
+            .collect();
+        let records = [
+            ("Geometry", json!({"m_pFaces": [reference(Some(FACE))]})),
+            (
+                "Face",
+                json!({
+                    "m_pFirstLoop": reference(Some(RING)),
+                    "m_pSurf": reference(Some(SURFACE)),
+                    "m_faceRegions": [],
+                    "m_faceFlags_v9": 0,
+                    "m_renderStyleId": 0,
+                }),
+            ),
+            (
+                "HermiteSurf",
+                json!({
+                    "m_uParams": [0., 1.], "m_vParams": [0., 1.], "m_periodic": [false, false],
+                    "m_orientFlag": true, "m_Envelope": {"m_corners": [[0., 0.], [1., 1.]]},
+                    "m_NodeArray": nodes,
+                }),
+            ),
+            (
+                "EdgeLoop",
+                json!({
+                    "m_pFace": reference(Some(FACE)),
+                    "m_next": reference(Some(FIRST)),
+                    "m_nextLoop": reference(None),
+                    "m_open": false,
+                }),
+            ),
+            ("Edge", side(FIRST + 1, [0., 0.], [1., 0.])),
+            ("Edge", side(FIRST + 2, [1., 0.], [1., 0.5])),
+            ("Edge", side(FIRST + 3, [1., 0.5 + gap], [1., 1.])),
+            ("Edge", side(FIRST + 4, [1., 1.], [0., 1.])),
+            ("Edge", side(RING, [0., 1.], [0., 0.])),
+        ];
+        let objects: Vec<Value> = records
+            .into_iter()
+            .enumerate()
+            .map(|(index, (class, fields))| {
+                json!({
+                    "class_tag": 0, "class_name": class, "token": index + 1,
+                    "start": 0, "fields_end": 0, "fields": fields,
+                })
+            })
+            .collect();
+        serde_json::from_value(json!({"consumed_bytes": 0, "objects": objects, "edges": []}))
+            .expect("generated Hermite face graph")
+    }
+
+    // The research switches read the environment: a run that sets one is not the
+    // default these tests describe.
+    fn research_environment() -> bool {
+        [
+            "RVT_2085_HERMITE_RECOVERY",
+            "RVT_2085_HERMITE_PERIMETER",
+            "RVT_2085_NARROW_TRIM_STRIP",
+        ]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+    }
+
+    fn decode_hermite(
+        graph: &crate::native_parameters::ObjectGraph,
+        hermite_surfaces: bool,
+    ) -> super::GraphicsMeshes {
+        super::graphics_impl(
+            graph,
+            &|_| None,
+            3,
+            false,
+            false,
+            false,
+            false,
+            hermite_surfaces,
+        )
+    }
+
+    #[test]
+    fn hermite_face_meshes_with_fidelity() {
+        if research_environment() {
+            eprintln!("skipping: a research switch is set");
+            return;
+        }
+        let graph = hermite_face_graph(0., 0.);
+        let meshes = decode_hermite(&graph, true);
+        assert!(meshes.diagnostics.is_empty(), "{:?}", meshes.diagnostics);
+        let [mesh] = meshes.primitives.as_slice() else {
+            panic!("the Hermite face must draw one primitive");
+        };
+        assert!(!mesh.triangles.is_empty());
+        // The flat patch is the unit square, wound as the face says.
+        let area: f64 = mesh
+            .triangles
+            .iter()
+            .map(|t| {
+                let [a, b, c] = t.map(|i| mesh.vertices[i as usize]);
+                let twice = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+                assert!(twice > 0., "inverted triangle");
+                twice * 0.5
+            })
+            .sum();
+        assert!((area - 1.).abs() < 1e-10, "unit square has area {area}");
+
+        // Without the switch the face is refused as it always was.
+        let refused = decode_hermite(&graph, false);
+        assert!(refused.primitives.is_empty());
+        assert!(
+            refused
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("unsupported surface HermiteSurf")),
+            "{:?}",
+            refused.diagnostics
+        );
+    }
+
+    #[test]
+    fn hermite_face_triangle_budget() {
+        if research_environment() {
+            eprintln!("skipping: a research switch is set");
+            return;
+        }
+        let graph = hermite_face_graph(0., 1.);
+        // At the reader's own chord the bent patch asks more than the budget.
+        let fine = crate::native_parametric_mesh::face(&graph, 1).unwrap();
+        assert!(
+            fine.triangles.len() > crate::native_parametric_mesh::HERMITE_MAX_TRIANGLES_PER_FACE,
+            "the fixture must be finer than the budget: {}",
+            fine.triangles.len()
+        );
+        let meshes = decode_hermite(&graph, true);
+        assert!(meshes.diagnostics.is_empty(), "{:?}", meshes.diagnostics);
+        let [mesh] = meshes.primitives.as_slice() else {
+            panic!("the Hermite face must draw one primitive");
+        };
+        assert!(
+            mesh.triangles.len() <= crate::native_parametric_mesh::HERMITE_MAX_TRIANGLES_PER_FACE,
+            "{} triangles",
+            mesh.triangles.len()
+        );
+        assert_eq!(
+            crate::native_parametric_mesh::HERMITE_MAX_TRIANGLES_PER_FACE,
+            2048
+        );
+    }
+
+    #[test]
+    fn hermite_option_keeps_strict_joins() {
+        if research_environment() {
+            eprintln!("skipping: a research switch is set");
+            return;
+        }
+        // The switch reads Hermite faces, not the research recovery.
+        assert!(!super::hermite_recovery_enabled());
+        // A side that resumes 5e-7 past where the last stopped closes only under
+        // the relaxed joins of `RVT_2085_HERMITE_RECOVERY` (the generated graph of
+        // `saved_hermite_recovery`): with the viewer's switch it stays refused,
+        // by the trim, not as an unsupported surface.
+        let meshes = decode_hermite(&hermite_face_graph(5e-7, 0.), true);
+        assert!(meshes.primitives.is_empty(), "{:?}", meshes.diagnostics);
+        assert!(
+            !meshes
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("unsupported surface")
+                    || d.contains("outside the coordinated repair scope")),
+            "{:?}",
+            meshes.diagnostics
+        );
+        assert!(!meshes.diagnostics.is_empty());
     }
 }

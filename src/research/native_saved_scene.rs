@@ -192,6 +192,9 @@ struct MeshRun<'a> {
     /// [`native_saved_mesh::graphics_pre2023`] (RE-342).
     pre2023: bool,
     recovery: Option<SavedMeshRecovery>,
+    /// Whether faces on a `HermiteSurf` are meshed for the viewer
+    /// (`SavedMeshFidelity::hermite_surfaces`), with the strict joins only.
+    hermite_surfaces: bool,
     control: &'a WalkerControl,
     /// Owners meshed so far, counted under a lock so the reports stay in
     /// order across workers.
@@ -222,6 +225,7 @@ fn mesh_elements(
                     run.include_filtered,
                     run.keep_imposter_meshes,
                     run.pre2023,
+                    run.hermite_surfaces,
                 ),
                 None => GraphicsMeshes::default(),
             });
@@ -425,6 +429,7 @@ fn extract_impl(
         keep_imposter_meshes: false,
         pre2023: file.layout_release()? < 2023,
         recovery: None,
+        hermite_surfaces: false,
         control,
         done: &done,
         total,
@@ -621,13 +626,24 @@ pub fn extract_in_batches_with_control(
     control: &WalkerControl,
     visit: impl FnMut(SavedElement) -> Result<()>,
 ) -> Result<()> {
-    extract_in_batches_with_recovery(file, options, detail_level, control, None, false, visit)
+    extract_in_batches_with_recovery(
+        file,
+        options,
+        detail_level,
+        control,
+        None,
+        false,
+        false,
+        visit,
+    )
 }
 
 /// [`extract_in_batches_with_control`] under a recovery request, and with the
 /// shapes of a filter the `GImposter` rule sets aside walked when
 /// `keep_imposter_meshes` is set (RE-300; the rendered content of a coarse
-/// saved mesh, [`native_saved_mesh::graphics_impl`]).
+/// saved mesh, [`native_saved_mesh::graphics_impl`]), and the faces on a
+/// `HermiteSurf` meshed when `hermite_surfaces` is set (the viewer's switch).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn extract_in_batches_with_recovery(
     file: &mut RevitFile,
     options: &Options,
@@ -635,6 +651,7 @@ pub(crate) fn extract_in_batches_with_recovery(
     control: &WalkerControl,
     recovery: Option<SavedMeshRecovery>,
     keep_imposter_meshes: bool,
+    hermite_surfaces: bool,
     mut visit: impl FnMut(SavedElement) -> Result<()>,
 ) -> Result<()> {
     ensure!(
@@ -740,6 +757,7 @@ pub(crate) fn extract_in_batches_with_recovery(
         keep_imposter_meshes,
         pre2023: file.layout_release()? < 2023,
         recovery,
+        hermite_surfaces,
         control,
         done: &done,
         total,

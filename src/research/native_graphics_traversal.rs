@@ -945,6 +945,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         assert!(meshes.diagnostics.is_empty(), "{:?}", meshes.diagnostics);
         assert_eq!(meshes.primitives.len(), 0);
@@ -961,6 +962,7 @@ mod tests {
             false,
             false,
             true,
+            false,
             false,
         );
         assert!(meshes.diagnostics.is_empty(), "{:?}", meshes.diagnostics);

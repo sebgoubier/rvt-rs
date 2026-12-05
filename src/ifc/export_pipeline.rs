@@ -1086,15 +1086,22 @@ mod tests {
         assert_eq!(fidelity.accept_partial_coverage, None);
         assert!(!fidelity.rendered_content_coarse);
         assert!(!fidelity.part_materials_all);
+        assert!(!fidelity.hermite_surfaces);
     }
 
     #[test]
     fn viewer_fidelity_reads_rendered_content_coarse() {
         let viewer = SavedMeshFidelity::viewer();
         assert!(viewer.rendered_content_coarse);
+        assert!(viewer.hermite_surfaces);
+        // Every other switch is upstream's once the viewer's own are put back.
         assert_eq!(
             SavedMeshFidelity {
                 rendered_content_coarse: false,
+                part_materials_all: false,
+                part_style_releases: SavedMeshFidelity::default().part_style_releases,
+                accept_partial_coverage: None,
+                hermite_surfaces: false,
                 ..viewer
             },
             SavedMeshFidelity::default()
