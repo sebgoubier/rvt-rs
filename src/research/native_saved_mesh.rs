@@ -2476,8 +2476,9 @@ enum HermiteFaces<'a> {
     /// repaired is noted in the slot, for the owner's repair scope (#2085).
     Recovery(&'a mut Option<bool>),
     /// The viewer's route (`SavedMeshFidelity::hermite_surfaces`): the reader
-    /// with the strict joins only, each face in at most
-    /// [`crate::native_parametric_mesh::HERMITE_MAX_TRIANGLES_PER_FACE`] triangles.
+    /// with the strict joins only, each face aiming at
+    /// [`crate::native_parametric_mesh::HERMITE_TARGET_TRIANGLES_PER_FACE`] triangles
+    /// and kept above it where the chord's ceiling or the trim's points ask more.
     Bounded,
 }
 fn face_indexed(
@@ -2521,7 +2522,7 @@ fn face_indexed(
                 return Ok(Some(crate::native_parametric_mesh::hermite_face_within(
                     g,
                     fi,
-                    crate::native_parametric_mesh::HERMITE_MAX_TRIANGLES_PER_FACE,
+                    crate::native_parametric_mesh::HERMITE_TARGET_TRIANGLES_PER_FACE,
                 )?));
             }
         }
@@ -5204,21 +5205,39 @@ mod tests {
     // Every node's tangents are `[1, 0, slope]` and `[0, 1, slope]`, so a larger
     // `slope` bends the patch and asks a finer grid.
     fn hermite_face_graph(gap: f64, slope: f64) -> crate::native_parameters::ObjectGraph {
+        hermite_face_graph_sampled(gap, slope, 0)
+    }
+
+    // [`hermite_face_graph`], its sides `v = 0` and `u = 0` each holding `samples`
+    // interior points, evenly spaced: every one is a knot of the face's grid,
+    // whatever the chord.
+    fn hermite_face_graph_sampled(
+        gap: f64,
+        slope: f64,
+        samples: usize,
+    ) -> crate::native_parameters::ObjectGraph {
         use serde_json::{Value, json};
         const FACE: usize = 1;
         const SURFACE: usize = 2;
         const RING: usize = 3;
         const FIRST: usize = 4;
         let reference = |index: Option<usize>| json!({"pointer_token": index.map_or(0, |i| i + 1), "offset": 0});
-        let side = |successor: usize, from: [f64; 2], to: [f64; 2]| -> Value {
-            let point = |uv: [f64; 2]| json!({"uv": [uv, [0., 0.]]});
+        let point = |uv: [f64; 2]| json!({"uv": [uv, [0., 0.]]});
+        let sampled = |successor: usize, from: [f64; 2], to: [f64; 2], count: usize| -> Value {
+            let interior: Vec<Value> = (1..=count)
+                .map(|i| {
+                    let t = i as f64 / (count + 1) as f64;
+                    point(std::array::from_fn(|k| from[k] + (to[k] - from[k]) * t))
+                })
+                .collect();
             json!({
                 "m_pFace": [reference(Some(FACE)), reference(None)],
                 "m_next": [reference(Some(successor)), reference(None)],
                 "m_firstAndLastEdgePnts": [point(from), point(to)],
-                "m_interiorEdgePnts": [],
+                "m_interiorEdgePnts": interior,
             })
         };
+        let side = |successor: usize, from: [f64; 2], to: [f64; 2]| sampled(successor, from, to, 0);
         let nodes: Vec<Value> = [0., 1.]
             .iter()
             .flat_map(|&y| {
@@ -5260,11 +5279,11 @@ mod tests {
                     "m_open": false,
                 }),
             ),
-            ("Edge", side(FIRST + 1, [0., 0.], [1., 0.])),
+            ("Edge", sampled(FIRST + 1, [0., 0.], [1., 0.], samples)),
             ("Edge", side(FIRST + 2, [1., 0.], [1., 0.5])),
             ("Edge", side(FIRST + 3, [1., 0.5 + gap], [1., 1.])),
             ("Edge", side(FIRST + 4, [1., 1.], [0., 1.])),
-            ("Edge", side(RING, [0., 1.], [0., 0.])),
+            ("Edge", sampled(RING, [0., 1.], [0., 0.], samples)),
         ];
         let objects: Vec<Value> = records
             .into_iter()
@@ -5354,10 +5373,11 @@ mod tests {
             return;
         }
         let graph = hermite_face_graph(0., 1.);
-        // At the reader's own chord the bent patch asks more than the budget.
+        // At the reader's own chord the bent patch asks more than the target, which
+        // a larger chord, under the ceiling, reaches.
         let fine = crate::native_parametric_mesh::face(&graph, 1).unwrap();
         assert!(
-            fine.triangles.len() > crate::native_parametric_mesh::HERMITE_MAX_TRIANGLES_PER_FACE,
+            fine.triangles.len() > crate::native_parametric_mesh::HERMITE_TARGET_TRIANGLES_PER_FACE,
             "the fixture must be finer than the budget: {}",
             fine.triangles.len()
         );
@@ -5367,14 +5387,68 @@ mod tests {
             panic!("the Hermite face must draw one primitive");
         };
         assert!(
-            mesh.triangles.len() <= crate::native_parametric_mesh::HERMITE_MAX_TRIANGLES_PER_FACE,
+            mesh.triangles.len()
+                <= crate::native_parametric_mesh::HERMITE_TARGET_TRIANGLES_PER_FACE,
             "{} triangles",
             mesh.triangles.len()
         );
         assert_eq!(
-            crate::native_parametric_mesh::HERMITE_MAX_TRIANGLES_PER_FACE,
+            crate::native_parametric_mesh::HERMITE_TARGET_TRIANGLES_PER_FACE,
             2048
         );
+        let (_, chord) = crate::native_parametric_mesh::hermite_face_with_chord(
+            &graph,
+            1,
+            crate::native_parametric_mesh::HERMITE_TARGET_TRIANGLES_PER_FACE,
+        )
+        .unwrap();
+        assert!(chord <= crate::native_parametric_mesh::HERMITE_MAX_CHORD);
+    }
+
+    #[test]
+    fn hermite_face_over_budget_is_kept() {
+        use crate::native_parametric_mesh::{
+            HERMITE_MAX_CHORD, HERMITE_TARGET_TRIANGLES_PER_FACE, hermite_face_with_chord,
+        };
+        if research_environment() {
+            eprintln!("skipping: a research switch is set");
+            return;
+        }
+        assert_eq!(HERMITE_MAX_CHORD, 0.032);
+        // A trim of 60 points on each of two sides asks over 3,600 triangles by
+        // itself, on a flat patch and on a bent one, whatever the chord: the
+        // face is drawn at the coarsest grid, not refused.
+        for slope in [0., 1.] {
+            let graph = hermite_face_graph_sampled(0., slope, 59);
+            let meshes = decode_hermite(&graph, true);
+            assert!(meshes.diagnostics.is_empty(), "{:?}", meshes.diagnostics);
+            let [mesh] = meshes.primitives.as_slice() else {
+                panic!("the Hermite face must draw one primitive");
+            };
+            assert!(
+                mesh.triangles.len() > HERMITE_TARGET_TRIANGLES_PER_FACE,
+                "{} triangles",
+                mesh.triangles.len()
+            );
+            let (kept, chord) =
+                hermite_face_with_chord(&graph, 1, HERMITE_TARGET_TRIANGLES_PER_FACE).unwrap();
+            assert_eq!(kept.triangles.len(), mesh.triangles.len());
+            assert!(chord <= HERMITE_MAX_CHORD, "chord {chord}");
+        }
+        // A patch bent so far that only the ceiling's chord cuts it in at most 64
+        // pieces, and still over the target there: kept at the ceiling.
+        let steep = hermite_face_graph(0., 60.);
+        let (mesh, chord) =
+            hermite_face_with_chord(&steep, 1, HERMITE_TARGET_TRIANGLES_PER_FACE).unwrap();
+        assert_eq!(chord, HERMITE_MAX_CHORD);
+        assert!(
+            mesh.triangles.len() > HERMITE_TARGET_TRIANGLES_PER_FACE,
+            "{} triangles",
+            mesh.triangles.len()
+        );
+        let meshes = decode_hermite(&steep, true);
+        assert!(meshes.diagnostics.is_empty(), "{:?}", meshes.diagnostics);
+        assert_eq!(meshes.primitives.len(), 1);
     }
 
     #[test]

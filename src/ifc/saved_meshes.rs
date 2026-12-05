@@ -411,9 +411,11 @@ pub struct SavedMeshFidelity {
     pub accept_partial_coverage: Option<f64>,
     /// Mesh the faces on a `HermiteSurf` with the fork's reader (RE-460),
     /// with the strict trim joins only (not the relaxed ones of
-    /// `SavedMeshRecovery::SharedBoundary`), each face in at most
-    /// `HERMITE_MAX_TRIANGLES_PER_FACE` (2,048) triangles. Off, such a face is
-    /// refused as an unsupported surface, as upstream does.
+    /// `SavedMeshRecovery::SharedBoundary`), each face aiming at
+    /// `HERMITE_TARGET_TRIANGLES_PER_FACE` (2,048) triangles with a chord of at
+    /// most `HERMITE_MAX_CHORD` (0.032 ft), and kept above the target where that
+    /// chord or the trim's own points ask more. Off, such a face is refused as an
+    /// unsupported surface, as upstream does.
     pub hermite_surfaces: bool,
 }
 

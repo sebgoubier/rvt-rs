@@ -898,7 +898,7 @@ impl ParametricSurface {
                     }
                 }
                 let (ku, kv) = best.with_context(|| {
-                    format!("a hermite patch needs more than {HERMITE_MAX_PIECES} pieces")
+                    format!("{HERMITE_PIECES_EXCEEDED} {HERMITE_MAX_PIECES} pieces")
                 })?;
                 along_u[ci] = along_u[ci].max(ku);
                 along_v[ri] = along_v[ri].max(kv);
@@ -923,6 +923,11 @@ fn c_range(c: &Curve) -> [f64; 2] {
 
 /// The most pieces one patch of a `HermiteSurf` is cut into along an axis (RE-460).
 const HERMITE_MAX_PIECES: usize = 64;
+
+/// How the error of a `HermiteSurf` patch that needs more than [`HERMITE_MAX_PIECES`]
+/// pieces at the chord asked starts ([`ParametricSurface::hermite_knots`]): the viewer's
+/// reader tries such a face again at a larger chord.
+pub(crate) const HERMITE_PIECES_EXCEEDED: &str = "a hermite patch needs more than";
 
 /// The cubic Hermite basis of one end of a cell at `x`: the value, its slope, the
 /// tangent's basis and its slope.

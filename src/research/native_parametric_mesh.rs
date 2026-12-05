@@ -1169,10 +1169,16 @@ pub fn face_grid(g: &ObjectGraph, fi: usize) -> Result<FaceGrid> {
 /// on every edge sample measured, and the other half of the bar is left to the mesh.
 const HERMITE_CHORD: f64 = 0.0005;
 
-/// The most triangles the viewer's reader draws one `HermiteSurf` face with
+/// The triangles the viewer's reader aims to draw one `HermiteSurf` face within
 /// ([`hermite_face_within`]): Snowdon Towers' spiral railing drew up to 11,267 at
-/// [`HERMITE_CHORD`].
-pub const HERMITE_MAX_TRIANGLES_PER_FACE: usize = 2048;
+/// [`HERMITE_CHORD`]. A target, not a refusal: a face its chord cannot bring under it is
+/// drawn at the coarsest grid tried.
+pub const HERMITE_TARGET_TRIANGLES_PER_FACE: usize = 2048;
+
+/// The largest chord the viewer's reader cuts a `HermiteSurf`'s patches at
+/// ([`hermite_face_within`]), 64 times [`HERMITE_CHORD`]: the geometric error is never let
+/// grow past it to meet [`HERMITE_TARGET_TRIANGLES_PER_FACE`].
+pub const HERMITE_MAX_CHORD: f64 = 0.032;
 
 /// [`face_grid`], the knots of a `HermiteSurf`'s patches cut at `hermite_chord`; every
 /// other surface's grid is [`face_grid`]'s.
@@ -1608,51 +1614,58 @@ pub fn face(g: &ObjectGraph, fi: usize) -> Result<FaceMesh> {
     face_with_perimeter_evidence(g, fi).map(|(mesh, _)| mesh)
 }
 
-/// A `HermiteSurf` face meshed in at most `max_triangles` triangles, for the viewer
-/// (`SavedMeshFidelity::hermite_surfaces`). It is [`face`] at [`HERMITE_CHORD`] when that
-/// fits; otherwise the chord the patches' knots are cut at is made four times larger, which
-/// halves the pieces of every patch cut in more than one, until the mesh fits. The trim's
-/// own points stay in the grid whatever the chord, so the outline every neighbour shares
-/// does not move; a face whose patches are already whole and still over the budget (a trim
-/// of many points) is refused. A patch that needs more than the pieces it may be cut into
-/// at a fine chord is over the budget too, and is tried at the next chord.
-pub(crate) fn hermite_face_within(
+/// A `HermiteSurf` face meshed for the viewer (`SavedMeshFidelity::hermite_surfaces`),
+/// aiming at `target` triangles at most. It is [`face`] at [`HERMITE_CHORD`] when that fits;
+/// otherwise the chord the patches' knots are cut at is made four times larger, which halves
+/// the pieces of every patch cut in more than one, until the mesh fits, the chord reaches
+/// [`HERMITE_MAX_CHORD`] or the grid stops shrinking (its patches are whole). The face is
+/// then kept at the last grid made, over `target` if need be: the trim's own points stay in
+/// the grid whatever the chord, so the outline every neighbour shares does not move, and a
+/// trim of many points can ask more than `target` by itself. A patch that needs more pieces
+/// than it may be cut into at a chord below the ceiling is tried at the next chord.
+pub(crate) fn hermite_face_within(g: &ObjectGraph, fi: usize, target: usize) -> Result<FaceMesh> {
+    hermite_face_with_chord(g, fi, target).map(|(mesh, _)| mesh)
+}
+
+/// [`hermite_face_within`], with the chord the face was kept at.
+pub(crate) fn hermite_face_with_chord(
     g: &ObjectGraph,
     fi: usize,
-    max_triangles: usize,
-) -> Result<FaceMesh> {
+    target: usize,
+) -> Result<(FaceMesh, f64)> {
     let mut chord = HERMITE_CHORD;
-    // The size of the last grid tried and the triangles it gave.
-    let mut last: Option<(usize, usize)> = None;
+    // The last grid made, with its mesh and its chord.
+    let mut kept: Option<(FaceGrid, ParametricMesh, f64)> = None;
     loop {
         let grid = match face_grid_with(g, fi, chord) {
             Ok(grid) => grid,
             Err(error)
-                if last.is_none()
-                    && chord < 1e6
+                if kept.is_none()
+                    && chord < HERMITE_MAX_CHORD
                     && error
                         .to_string()
-                        .starts_with("a hermite patch needs more than") =>
+                        .starts_with(crate::native_parametric_surface::HERMITE_PIECES_EXCEEDED) =>
             {
-                chord *= 4.;
+                chord = (chord * 4.).min(HERMITE_MAX_CHORD);
                 continue;
             }
             Err(error) => return Err(error),
         };
-        let size = grid.u.len() + grid.v.len();
-        if let Some((previous, triangles)) = last {
-            ensure!(
-                size < previous,
-                "Hermite face triangle budget exceeded: {triangles} triangles, at most {max_triangles}"
-            );
+        if let Some((previous, _, _)) = &kept
+            && grid.u.len() + grid.v.len() >= previous.u.len() + previous.v.len()
+        {
+            break;
         }
         let mesh = mesh_grid(g, fi, &grid)?;
-        if mesh.triangles.len() <= max_triangles {
-            return face_from_mesh(g, fi, grid.trim, mesh);
+        let fits = mesh.triangles.len() <= target;
+        kept = Some((grid, mesh, chord));
+        if fits || chord >= HERMITE_MAX_CHORD {
+            break;
         }
-        last = Some((size, mesh.triangles.len()));
-        chord *= 4.;
+        chord = (chord * 4.).min(HERMITE_MAX_CHORD);
     }
+    let (grid, mesh, chord) = kept.context("Hermite face grid")?;
+    Ok((face_from_mesh(g, fi, grid.trim, mesh)?, chord))
 }
 
 pub(crate) fn face_with_perimeter_evidence(g: &ObjectGraph, fi: usize) -> Result<(FaceMesh, bool)> {
