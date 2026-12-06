@@ -65,6 +65,7 @@
 //! - [`native_document`]: Streaming current-record extraction with structural schemas and native IDs
 //! - [`native_duct_shapes`]: A duct type's shape, from its native record
 //! - [`native_element`]: Bounded native Element base fields, using the structurally decoded schema
+//! - [`builtin_parameters`]: Revit's built-in parameters and categories by id, from the public API enumerations
 //! - [`native_element_parameters`]: An element's saved parameter values, named by the file's definitions, type values after its own (#35, RE-207)
 //! - [`native_element_types`]: The type a pipe, wall sweep or ramp names in its own native record (RE-240)
 //! - [`native_empty_faces`]: Strict classifier for the observed empty-trim saved-graphics records
@@ -116,6 +117,7 @@ pub mod element_record_wall_joins;
 pub mod es_refs;
 pub mod evidence;
 /// A project's active site and its shared-coordinates transform (RE-505).
+pub mod builtin_parameters;
 pub mod geo_location;
 pub mod graph_value;
 pub mod identity;

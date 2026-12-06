@@ -80,6 +80,14 @@ pub struct ElementParameter {
     pub target_name: Option<String>,
     /// The family of the family type an ElementId value names.
     pub target_family: Option<String>,
+    /// A built-in parameter's label in Revit's English interface, from the
+    /// public API enumeration ([`crate::builtin_parameters`]); `None` for any
+    /// other parameter, or a built-in id the enumeration does not list. `name`
+    /// stays `None` for a built-in: the file names none.
+    pub builtin_label: Option<&'static str>,
+    /// What a built-in parameter's `Double` value measures, read from its
+    /// member name, where `si_value` then holds it in SI units.
+    pub builtin_measure: Option<crate::builtin_parameters::BuiltInMeasure>,
     pub level: ParameterLevel,
     /// The record the value was read from: the element, or its type.
     pub source_element_id: i64,
@@ -405,6 +413,43 @@ fn read_selected(
             native_document::extract(file, &options, |record| visit(&mut records, record))?;
         }
     }
+    // The levels and phases a built-in ElementId value names, by the name
+    // Revit shows for them: a level's `m_text`, a phase's `m_name`.
+    let named_datums: BTreeSet<u64> = records
+        .values()
+        .flat_map(|record| record.own.iter())
+        .filter(|value| value.parameter_id < 0 && value.storage_type == "ElementId")
+        .filter_map(|value| value.value.as_i64())
+        .filter(|target| !materials.contains_key(target) && !symbols.contains_key(target))
+        .filter_map(|target| u64::try_from(target).ok())
+        .filter(|target| *target > 0 && !ids.contains(target))
+        .collect();
+    let mut datum_names: BTreeMap<i64, String> = BTreeMap::new();
+    if !named_datums.is_empty() {
+        let options = Options {
+            selected_ids: named_datums,
+            releases: native_document::NATIVE_RELEASES,
+            ..Default::default()
+        };
+        native_document::extract(file, &options, |record| {
+            let Some(graph) = &record.graph else {
+                return Ok(());
+            };
+            let Ok(id) = i64::try_from(record.identity.element_id) else {
+                return Ok(());
+            };
+            let root = &graph.objects[0];
+            let field = match root.class_name.as_str() {
+                "Level" => "m_text",
+                "ProjectPhase" => "m_name",
+                _ => return Ok(()),
+            };
+            if let Some(name) = root.fields.get(field).and_then(Fv::as_str) {
+                datum_names.insert(id, name.to_string());
+            }
+            Ok(())
+        })?;
+    }
     let mut result = ElementParameters::default();
     for &element_id in ids {
         let Some(record) = i64::try_from(element_id)
@@ -446,6 +491,13 @@ fn read_selected(
             };
             if let Some(name) = materials.get(&target) {
                 value.target_name = Some(name.clone());
+            } else if let Some(category) = (target < -1)
+                .then(|| crate::builtin_parameters::builtin_category(target))
+                .flatten()
+            {
+                value.target_name = Some(category.to_string());
+            } else if let Some(name) = datum_names.get(&target) {
+                value.target_name = Some(name.clone());
             } else if let Some((family, name)) = symbols.get(&target) {
                 value.target_name = Some(name.clone());
                 value.target_family = family.and_then(|family| families.get(&family)).cloned();
@@ -477,8 +529,14 @@ fn parameter(
         (Some(spec), Some(n)) if spec.starts_with("autodesk.spec:spec.bool-") => Fv::Bool(n != 0),
         _ => raw.clone(),
     };
+    let builtin = (parameter_id < 0)
+        .then(|| crate::builtin_parameters::builtin_parameter(parameter_id))
+        .flatten();
     let (si_value, si_unit) = match (spec.as_deref(), raw.as_f64()) {
         (Some(spec), Some(n)) if storage_type == "Double" => si(spec, n),
+        (None, Some(n)) if storage_type == "Double" => {
+            builtin.map_or((None, None), |(_, _, measure)| builtin_si(measure, n))
+        }
         _ => (None, None),
     };
     ElementParameter {
@@ -495,10 +553,29 @@ fn parameter(
         si_unit,
         target_name: None,
         target_family: None,
+        builtin_label: builtin.map(|(_, label, _)| label),
+        builtin_measure: builtin.map(|(_, _, measure)| measure),
         level: ParameterLevel::Instance,
         source_element_id,
         source_class: source_class.to_string(),
     }
+}
+
+/// A built-in parameter's `Double` in SI units, by the measure its member
+/// name reads.
+fn builtin_si(
+    measure: crate::builtin_parameters::BuiltInMeasure,
+    value: f64,
+) -> (Option<f64>, Option<&'static str>) {
+    use crate::builtin_parameters::BuiltInMeasure;
+    let spec = match measure {
+        BuiltInMeasure::Length => "autodesk.spec.aec:length-",
+        BuiltInMeasure::Area => "autodesk.spec.aec:area-",
+        BuiltInMeasure::Volume => "autodesk.spec.aec:volume-",
+        BuiltInMeasure::Angle => "autodesk.spec.aec:angle-",
+        BuiltInMeasure::None => return (None, None),
+    };
+    si(spec, value)
 }
 
 /// A value in Revit's internal units as SI, for the specs whose internal
