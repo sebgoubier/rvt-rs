@@ -5552,7 +5552,8 @@ pub const SLAB_SHAPE_REFUSAL_PROPERTY: &str = "SlabShapeRefusal";
 /// [`SAVED_MESH_PARTIAL_PREFIX`] followed by the decoder diagnostics that left
 /// the mesh partial (RE-224), with their digits written as `#`, or
 /// [`SAVED_MESH_NOT_CANDIDATE_PREFIX`] and why the pass did not look, or
-/// [`SAVED_MESH_NOT_OFFERED_PREFIX`] and why no pass ran.
+/// [`SAVED_MESH_NOT_OFFERED_PREFIX`] and why no pass ran, or
+/// [`SAVED_MESH_COARSE_FAILED_PREFIX`] and the error that stopped the coarse pass.
 pub const SAVED_MESH_REFUSAL_PROPERTY: &str = "SavedMeshRefusal";
 
 /// The property of a body drawn from a saved mesh that did not decode whole but
@@ -5580,6 +5581,12 @@ pub const SAVED_MESH_ELEMENT_ID_SHARED: &str = "element_id_shared";
 /// The start of the [`SAVED_MESH_REFUSAL_PROPERTY`] of an element whose saved
 /// graphics did not decode whole.
 pub const SAVED_MESH_PARTIAL_PREFIX: &str = "partial: ";
+
+/// The start of the [`SAVED_MESH_REFUSAL_PROPERTY`] of a candidate the coarse
+/// pass (detail 1, `SavedMeshFidelity::rendered_content_coarse`) did not reach
+/// because it stopped on an error: followed by that error. The first pass's
+/// bodies stay as they are and the export goes on.
+pub const SAVED_MESH_COARSE_FAILED_PREFIX: &str = "coarse_pass_failed: ";
 
 /// The start of the [`SAVED_MESH_REFUSAL_PROPERTY`] of a box body the pass did
 /// not take as a candidate, so that it looked at no saved graphics (#1645):

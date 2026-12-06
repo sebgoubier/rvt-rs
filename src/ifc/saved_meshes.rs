@@ -61,12 +61,13 @@ use super::entities::{
 };
 use super::export_content::{
     BEAM_AXIS_BODY_SOURCE, BEAM_BOX_BODY_SOURCE, INSTANCE_ORIENTED_BODY_SOURCE,
-    INSTANCE_TURNED_BODY_SOURCE, RECORD_BBOX_BODY_SOURCE, SAVED_MESH_ELEMENT_ID_SHARED,
-    SAVED_MESH_NO_GRAPHICS, SAVED_MESH_NO_MESH, SAVED_MESH_NO_TRIANGLES,
-    SAVED_MESH_NOT_CANDIDATE_PREFIX, SAVED_MESH_NOT_OFFERED_PREFIX, SAVED_MESH_PARTIAL_PREFIX,
-    SAVED_MESH_PARTIAL_PROPERTY, SAVED_MESH_REFUSAL_PROPERTY, SLAB_SHAPE_REFUSAL_PROPERTY,
-    SPACE_OUTLINE_SAVED_MESH, SPACE_OUTLINE_SOURCE_PROPERTY, WALL_BASE_SOURCE_PROPERTY,
-    WALL_TOP_SLOPED_BODY_HEIGHT_SOURCE, WALL_TOP_STEPPED_BODY_HEIGHT_SOURCE,
+    INSTANCE_TURNED_BODY_SOURCE, RECORD_BBOX_BODY_SOURCE, SAVED_MESH_COARSE_FAILED_PREFIX,
+    SAVED_MESH_ELEMENT_ID_SHARED, SAVED_MESH_NO_GRAPHICS, SAVED_MESH_NO_MESH,
+    SAVED_MESH_NO_TRIANGLES, SAVED_MESH_NOT_CANDIDATE_PREFIX, SAVED_MESH_NOT_OFFERED_PREFIX,
+    SAVED_MESH_PARTIAL_PREFIX, SAVED_MESH_PARTIAL_PROPERTY, SAVED_MESH_REFUSAL_PROPERTY,
+    SLAB_SHAPE_REFUSAL_PROPERTY, SPACE_OUTLINE_SAVED_MESH, SPACE_OUTLINE_SOURCE_PROPERTY,
+    WALL_BASE_SOURCE_PROPERTY, WALL_TOP_SLOPED_BODY_HEIGHT_SOURCE,
+    WALL_TOP_STEPPED_BODY_HEIGHT_SOURCE,
 };
 use super::mesh_volume::{
     BeamQuantities, ColumnQuantities, MESH_LENGTH_REACH, Placed, Prism, all_faces_flat,
@@ -1164,27 +1165,19 @@ fn attach_impl(
         {
             part_runs.push((*index, runs));
         }
-        let volume = all_faces_flat(primitives)
-            .then(|| closed_mesh_volume(&vertices, &triangles))
-            .flatten();
-        let plate_width = volume
-            .filter(|_| ifc_type.eq_ignore_ascii_case("IFCPLATE"))
-            .and_then(|volume| box_plan_width(&vertices, &triangles, volume));
-        let column_volume = ifc_type
-            .eq_ignore_ascii_case("IFCCOLUMN")
-            .then(|| oriented_mesh_volume(primitives, *origin))
-            .flatten();
-        let column_height = ifc_type
-            .eq_ignore_ascii_case("IFCCOLUMN")
-            .then(|| {
-                let (low, high) = vertices
-                    .iter()
-                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), v| {
-                        (low.min(v[2]), high.max(v[2]))
-                    });
-                high - low
-            })
-            .filter(|height| height.is_finite() && *height > 0.0);
+        let BodyQuantities {
+            volume,
+            plate_width,
+            column_volume,
+            column_height,
+        } = body_quantities(
+            ifc_type,
+            primitives,
+            &vertices,
+            &triangles,
+            *origin,
+            accepted_partial.is_some(),
+        );
         // RE-418: the mullion's own axis, from its record, turned into the
         // element's frame as its mesh is.
         let member = volume
@@ -1233,11 +1226,7 @@ fn attach_impl(
         let column = volume
             .filter(|_| ifc_type.eq_ignore_ascii_case("IFCCOLUMN"))
             .and_then(|_| column_quantities(&vertices, &triangles));
-        report.replaced += 1;
-        if accepted_partial.is_some() {
-            report.partial_accepted += 1;
-        }
-        report.triangles += triangles.len();
+        let triangle_count = triangles.len();
         *solid_shape = Some(SolidShape::TriangulatedFaceSet {
             vertices_feet: vertices,
             triangles,
@@ -1263,46 +1252,7 @@ fn attach_impl(
         if let Some(width) = plate_width {
             plate_widths.push((*index, width));
         }
-        for property in &mut set.properties {
-            if property.name == "BodySource" {
-                let source = if accepted_partial.is_some() {
-                    SAVED_MESH_PARTIAL_BODY_SOURCE
-                } else {
-                    SAVED_MESH_BODY_SOURCE
-                };
-                property.value = PropertyValue::Text(source.into());
-            } else if property.name == SPACE_OUTLINE_SOURCE_PROPERTY {
-                property.value = PropertyValue::Text(SPACE_OUTLINE_SAVED_MESH.into());
-            } else if property.name == "ProfileResolved" {
-                property.value = PropertyValue::Boolean(false);
-            }
-        }
-        // What describes a body that is no longer the outline block or the
-        // box: where its outline came from and why its shape was not drawn.
-        set.properties.retain(|property| {
-            !matches!(
-                property.name.as_str(),
-                "ProfileSource"
-                    | "ProfileVertexCount"
-                    | "ProfileVoidCount"
-                    | SLAB_SHAPE_REFUSAL_PROPERTY
-                    | SAVED_MESH_DETAIL_PROPERTY
-            )
-        });
-        if let Some(reason) = accepted_partial {
-            set.properties
-                .retain(|property| property.name != SAVED_MESH_REFUSAL_PROPERTY);
-            set.properties.push(Property {
-                name: SAVED_MESH_PARTIAL_PROPERTY.into(),
-                value: PropertyValue::Text(reason),
-            });
-        }
-        if coarse {
-            set.properties.push(Property {
-                name: SAVED_MESH_DETAIL_PROPERTY.into(),
-                value: PropertyValue::Text(SAVED_MESH_DETAIL_COARSE.into()),
-            });
-        }
+        mark_saved_body(&mut report, set, triangle_count, accepted_partial, coarse);
         Ok(())
     };
     // Each element is taken as it is meshed and its decoded graphs freed with
@@ -1338,11 +1288,12 @@ fn attach_impl(
                 place(element, true)
             },
         );
+        let mut failure = None;
         if let Err(error) = coarse {
             // A cancellation ends the attach as the first pass's does. Any
             // other failure of this optional pass leaves the first pass's
-            // bodies as they are: the coarse candidates it did not reach keep
-            // their boxes, refused as they were before the pass existed.
+            // bodies as they are and the export goes on; the coarse candidates
+            // it did not reach keep their boxes and say why.
             let cancelled = control.check().is_err()
                 || matches!(
                     error.downcast_ref::<crate::Error>(),
@@ -1351,16 +1302,14 @@ fn attach_impl(
             if cancelled {
                 return Err(error);
             }
+            failure = Some(format!("{error:#}"));
         }
         // A candidate the coarse pass never handed back is refused as it was
-        // at detail 3 (no primitive), not left with no reason.
+        // at detail 3 (no primitive), or with the error that stopped the pass.
+        let reason = coarse_unreached_reason(failure.as_deref());
         for id in coarse_ids.difference(&visited) {
             if let Some(indices) = by_id.get(id) {
-                refusals.extend(
-                    indices
-                        .iter()
-                        .map(|index| (*index, SAVED_MESH_NO_MESH.to_string())),
-                );
+                refusals.extend(indices.iter().map(|index| (*index, reason.clone())));
             }
         }
     }
@@ -1389,6 +1338,128 @@ fn attach_impl(
         note_refusal(model, index, reason);
     }
     Ok(report)
+}
+
+/// Why a candidate of the coarse pass that the pass never handed back keeps
+/// its box: [`SAVED_MESH_NO_MESH`] as at detail 3, or, where the pass stopped
+/// on `failure`, [`SAVED_MESH_COARSE_FAILED_PREFIX`] and that error.
+fn coarse_unreached_reason(failure: Option<&str>) -> String {
+    match failure {
+        Some(error) => format!("{SAVED_MESH_COARSE_FAILED_PREFIX}{error}"),
+        None => SAVED_MESH_NO_MESH.to_string(),
+    }
+}
+
+/// What a saved mesh gives of its element's body besides its shape: the
+/// volume of a closed mesh of flat faces, a curtain panel's width, a column's
+/// volume and height. The beam, column and mullion readings follow `volume`.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct BodyQuantities {
+    volume: Option<f64>,
+    plate_width: Option<f64>,
+    column_volume: Option<f64>,
+    column_height: Option<f64>,
+}
+
+/// The [`BodyQuantities`] of an element of `ifc_type` drawn from `primitives`
+/// (`vertices` and `triangles` in its frame, at `origin`). A `partial` mesh,
+/// accepted because it covers the element's box, gives none: what it left out
+/// would be missing from them.
+fn body_quantities(
+    ifc_type: &str,
+    primitives: &[Primitive],
+    vertices: &[[f64; 3]],
+    triangles: &[BrepTriangle],
+    origin: [f64; 3],
+    partial: bool,
+) -> BodyQuantities {
+    if partial {
+        return BodyQuantities::default();
+    }
+    let volume = all_faces_flat(primitives)
+        .then(|| closed_mesh_volume(vertices, triangles))
+        .flatten();
+    let plate_width = volume
+        .filter(|_| ifc_type.eq_ignore_ascii_case("IFCPLATE"))
+        .and_then(|volume| box_plan_width(vertices, triangles, volume));
+    let column = ifc_type.eq_ignore_ascii_case("IFCCOLUMN");
+    let column_volume = column
+        .then(|| oriented_mesh_volume(primitives, origin))
+        .flatten();
+    let column_height = column
+        .then(|| {
+            let (low, high) = vertices
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), v| {
+                    (low.min(v[2]), high.max(v[2]))
+                });
+            high - low
+        })
+        .filter(|height| height.is_finite() && *height > 0.0);
+    BodyQuantities {
+        volume,
+        plate_width,
+        column_volume,
+        column_height,
+    }
+}
+
+/// Count in `report` the body drawn from a saved mesh of `triangles`
+/// triangles and say so on its `set`: its `BodySource`, the partial mesh's
+/// reason where `accepted_partial` is one (and no refusal), and the coarse
+/// detail it was read at (`coarse`). What described its box goes.
+fn mark_saved_body(
+    report: &mut SavedMeshReport,
+    set: &mut PropertySet,
+    triangles: usize,
+    accepted_partial: Option<String>,
+    coarse: bool,
+) {
+    report.replaced += 1;
+    if accepted_partial.is_some() {
+        report.partial_accepted += 1;
+    }
+    report.triangles += triangles;
+    for property in &mut set.properties {
+        if property.name == "BodySource" {
+            let source = if accepted_partial.is_some() {
+                SAVED_MESH_PARTIAL_BODY_SOURCE
+            } else {
+                SAVED_MESH_BODY_SOURCE
+            };
+            property.value = PropertyValue::Text(source.into());
+        } else if property.name == SPACE_OUTLINE_SOURCE_PROPERTY {
+            property.value = PropertyValue::Text(SPACE_OUTLINE_SAVED_MESH.into());
+        } else if property.name == "ProfileResolved" {
+            property.value = PropertyValue::Boolean(false);
+        }
+    }
+    // What describes a body that is no longer the outline block or the
+    // box: where its outline came from and why its shape was not drawn.
+    set.properties.retain(|property| {
+        !matches!(
+            property.name.as_str(),
+            "ProfileSource"
+                | "ProfileVertexCount"
+                | "ProfileVoidCount"
+                | SLAB_SHAPE_REFUSAL_PROPERTY
+                | SAVED_MESH_DETAIL_PROPERTY
+        )
+    });
+    if let Some(reason) = accepted_partial {
+        set.properties
+            .retain(|property| property.name != SAVED_MESH_REFUSAL_PROPERTY);
+        set.properties.push(Property {
+            name: SAVED_MESH_PARTIAL_PROPERTY.into(),
+            value: PropertyValue::Text(reason),
+        });
+    }
+    if coarse {
+        set.properties.push(Property {
+            name: SAVED_MESH_DETAIL_PROPERTY.into(),
+            value: PropertyValue::Text(SAVED_MESH_DETAIL_COARSE.into()),
+        });
+    }
 }
 
 /// How far, relative to the rectangle's, the section of a column's mesh may
@@ -3148,6 +3219,135 @@ mod tests {
         let alpha = (1.0 - materials[0].transparency.unwrap().clamp(0.0, 1.0)) as f32;
         assert_eq!(alpha, 1.0);
         assert_eq!(runs[1].material_index, Some(1));
+    }
+
+    /// A closed cube of side 2 ft, one primitive per face, wound outwards.
+    fn cube_primitives() -> Vec<Primitive> {
+        let faces: [([f64; 3], [[f64; 3]; 4]); 6] = [
+            (
+                [0.0, 0.0, -1.0],
+                [[0., 0., 0.], [0., 2., 0.], [2., 2., 0.], [2., 0., 0.]],
+            ),
+            (
+                [0.0, 0.0, 1.0],
+                [[0., 0., 2.], [2., 0., 2.], [2., 2., 2.], [0., 2., 2.]],
+            ),
+            (
+                [0.0, -1.0, 0.0],
+                [[0., 0., 0.], [2., 0., 0.], [2., 0., 2.], [0., 0., 2.]],
+            ),
+            (
+                [0.0, 1.0, 0.0],
+                [[0., 2., 0.], [0., 2., 2.], [2., 2., 2.], [2., 2., 0.]],
+            ),
+            (
+                [-1.0, 0.0, 0.0],
+                [[0., 0., 0.], [0., 0., 2.], [0., 2., 2.], [0., 2., 0.]],
+            ),
+            (
+                [1.0, 0.0, 0.0],
+                [[2., 0., 0.], [2., 2., 0.], [2., 2., 2.], [2., 0., 2.]],
+            ),
+        ];
+        faces
+            .into_iter()
+            .map(|(normal, corners)| Primitive {
+                vertices: corners.to_vec(),
+                normals: vec![normal; 4],
+                triangles: vec![[0, 1, 2], [0, 2, 3]],
+                ..primitive(0)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn whole_column_mesh_gives_its_quantities() {
+        let primitives = cube_primitives();
+        let (vertices, triangles) = local_mesh(&primitives, [0.0; 3], None);
+        let found = body_quantities(
+            "IFCCOLUMN",
+            &primitives,
+            &vertices,
+            &triangles,
+            [0.0; 3],
+            false,
+        );
+        assert!((found.volume.unwrap() - 8.0).abs() < 1e-9, "{found:?}");
+        assert!(
+            (found.column_volume.unwrap() - 8.0).abs() < 1e-9,
+            "{found:?}"
+        );
+        assert!(
+            (found.column_height.unwrap() - 2.0).abs() < 1e-9,
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn accepted_partial_mesh_gives_no_quantity() {
+        let primitives = cube_primitives();
+        let (vertices, triangles) = local_mesh(&primitives, [0.0; 3], None);
+        for ifc_type in [
+            "IFCCOLUMN",
+            "IFCPLATE",
+            "IFCBEAM",
+            "IFCMEMBER",
+            "IFCFURNITURE",
+        ] {
+            let found =
+                body_quantities(ifc_type, &primitives, &vertices, &triangles, [0.0; 3], true);
+            assert_eq!(found, BodyQuantities::default(), "{ifc_type}");
+        }
+    }
+
+    #[test]
+    fn accepted_partial_mesh_is_marked_partial_and_not_refused() {
+        let text = |value: &str| PropertyValue::Text(value.into());
+        let mut set = PropertySet {
+            name: "Pset".into(),
+            properties: vec![
+                Property {
+                    name: "BodySource".into(),
+                    value: text(RECORD_BBOX_BODY_SOURCE),
+                },
+                Property {
+                    name: SAVED_MESH_REFUSAL_PROPERTY.into(),
+                    value: text("refused before"),
+                },
+            ],
+        };
+        let mut report = SavedMeshReport::default();
+        let reason = format!("{SAVED_MESH_PARTIAL_PREFIX}unsupported surface");
+        mark_saved_body(&mut report, &mut set, 12, Some(reason.clone()), false);
+        let value = |name: &str| {
+            set.properties
+                .iter()
+                .find(|property| property.name == name)
+                .map(|property| match &property.value {
+                    PropertyValue::Text(text) => text.clone(),
+                    _ => String::new(),
+                })
+        };
+        assert_eq!(
+            value("BodySource"),
+            Some(SAVED_MESH_PARTIAL_BODY_SOURCE.to_string())
+        );
+        assert_eq!(value(SAVED_MESH_PARTIAL_PROPERTY), Some(reason));
+        assert_eq!(value(SAVED_MESH_REFUSAL_PROPERTY), None);
+        assert_eq!(
+            (report.replaced, report.partial_accepted, report.partial),
+            (1, 1, 0)
+        );
+        assert_eq!(report.triangles, 12);
+    }
+
+    #[test]
+    fn coarse_candidate_not_reached_says_the_pass_error() {
+        assert_eq!(coarse_unreached_reason(None), SAVED_MESH_NO_MESH);
+        assert_eq!(
+            coarse_unreached_reason(Some("graph too large")),
+            "coarse_pass_failed: graph too large"
+        );
     }
 
     #[test]
