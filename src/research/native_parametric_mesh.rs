@@ -93,6 +93,28 @@ fn keeps_saved_chords(surface: &ParametricSurface) -> bool {
 // The component comes back with whether `main`'s guard, which refused one with
 // an edge naming fewer than two faces anywhere in it, would have refused it:
 // such a component is drawn only because the guard was narrowed (#1683).
+thread_local! {
+    /// Whether the faces meshed on this thread are the viewer's
+    /// (`SavedMeshFidelity::hermite_surfaces`), set by [`with_viewer_route`].
+    static VIEWER_ROUTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `mesh` with the viewer's route on or off on this thread, restoring the
+/// caller's after, even when `mesh` unwinds. On the viewer's route a ruled
+/// component with an edge that names fewer than two faces is drawn each face on
+/// its own grid rather than refused (lot 2b): on a wall cut by its openings,
+/// those edges border the faces of the body before the cut, which are not drawn.
+pub(crate) fn with_viewer_route<T>(on: bool, mesh: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            VIEWER_ROUTE.set(self.0);
+        }
+    }
+    let _restore = Restore(VIEWER_ROUTE.replace(on));
+    mesh()
+}
+
 fn ruled_surface_component(
     g: &ObjectGraph,
     start_face: usize,
@@ -174,6 +196,9 @@ fn ruled_surface_component(
         .iter()
         .find(|face| ruled(**face) && invalid_by_face.contains(face))
     {
+        if VIEWER_ROUTE.get() {
+            return Ok((component, true));
+        }
         anyhow::bail!("malformed ruled-surface edge is connected to face {face}");
     }
     let refused_before = component.iter().any(|face| invalid_by_face.contains(face));

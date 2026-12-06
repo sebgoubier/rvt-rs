@@ -80,6 +80,10 @@ fn basis(f: &Fv) -> Result<(Point, Point, Point)> {
 }
 
 pub fn surface_of_revolution_point(g: &ObjectGraph, si: usize, u: f64, v: f64) -> Result<Point> {
+    ensure!(
+        g.objects.get(si).is_some_and(|s| s.class_name == "SurfRev"),
+        "not SurfRev"
+    );
     let surface = ParametricSurface::read(g, si)?;
     ensure!(
         matches!(surface, ParametricSurface::SurfRev { .. }),
@@ -482,6 +486,34 @@ impl ParametricSurface {
                         .context("surface orientation")?,
                     profile1,
                     profile2,
+                })
+            }
+            // A cylinder `center + r (cos u x + sin u y) + v z` is the revolution of
+            // the straight line at radius `r` along `z` (lot 2b): read so, it is
+            // meshed with any number of trim loops, as the faces a ladder's rungs
+            // pierce hold. The cylinder reader stays the route for one or two.
+            "CylSurf" => {
+                let (x, y, z) = basis(&s.fields)?;
+                let radius = s.fields["m_radius"].as_f64().context("cylinder radius")?;
+                ensure!(radius.is_finite() && radius > 0., "invalid cylinder radius");
+                ensure!(
+                    envelope[1][0] - envelope[0][0] <= std::f64::consts::TAU + 1e-7,
+                    "cylinder envelope crosses its seam"
+                );
+                Ok(Self::SurfRev {
+                    center: p(&s.fields["m_center"], "surface center")?,
+                    x,
+                    y,
+                    z,
+                    envelope,
+                    orient: s.fields["m_orientFlag"]
+                        .as_bool()
+                        .context("surface orientation")?,
+                    profile: Curve::Line {
+                        origin: [radius, 0., 0.],
+                        direction: [0., 0., 1.],
+                        range: [envelope[0][1], envelope[1][1]],
+                    },
                 })
             }
             "ConeSurf" => {

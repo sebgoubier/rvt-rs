@@ -1026,7 +1026,17 @@ fn refined_plane_edge(
     let mut shared_strip_edges = SharedStripEdges::new();
     let (u_values, v_values, evaluate): (Vec<f64>, Vec<f64>, SurfaceEval) = if kind == "CylSurf" {
         let profile = CylinderTessellationProfile::default();
-        let mesh = cylinder_face_with_shared_edges(g, other, profile, &mut shared_strip_edges)?;
+        let mesh = match cylinder_face_with_shared_edges(g, other, profile, &mut shared_strip_edges)
+        {
+            Ok(mesh) => mesh,
+            // A cylinder of three trim loops or more is not meshed by the cylinder
+            // reader (lot 2b: a ladder's rails, pierced by its rungs): the plane
+            // keeps its edge as saved rather than failing with it.
+            Err(error) if format!("{error:#}").contains("multiple cylinder trim loops") => {
+                return Ok(original);
+            }
+            Err(error) => return Err(error),
+        };
         let cylinder = mesh
             .analytic_surface
             .context("cylinder analytic metadata missing")?;
@@ -2646,11 +2656,19 @@ fn face_parts_indexed(
         .context("face surface")?;
     let p = &g.objects[pi];
     if p.class_name == "CylSurf" {
-        return Ok(Some(vec![cylinder_face(
-            g,
-            fi,
-            CylinderTessellationProfile::default(),
-        )?]));
+        let viewer = matches!(hermite, HermiteFaces::Bounded);
+        return match cylinder_face(g, fi, CylinderTessellationProfile::default()) {
+            Ok(mesh) => Ok(Some(vec![mesh])),
+            // The viewer's route (lot 2b): a cylinder of three trim loops or more,
+            // which the cylinder reader refuses, is meshed as the revolution of a
+            // straight line, any number of loops cut from its grid.
+            Err(error)
+                if viewer && format!("{error:#}").contains("multiple cylinder trim loops") =>
+            {
+                Ok(Some(vec![crate::native_parametric_mesh::face(g, fi)?]))
+            }
+            Err(error) => Err(error),
+        };
     }
     // `HermiteSurf` (RE-460) is routed behind `RVT_2085_HERMITE_RECOVERY`, as its
     // bodies are measured against Revit's exports on the contributor's family alone (#2085),
@@ -3902,6 +3920,10 @@ pub struct GraphicsMeshes {
     /// kept beside the finished faces and not drawn (lot 2b, to be measured).
     #[serde(default)]
     pub uncut_faces: usize,
+    /// Faces of a geometry that failed to decode and were left out alone, each
+    /// with its diagnostic, the geometry's other faces kept (lot 2b).
+    #[serde(default)]
+    pub failed_faces: usize,
     pub rejected_filters: usize,
     #[serde(default)]
     pub excluded_visibility_branches: usize,
@@ -4076,7 +4098,20 @@ pub(crate) fn graphics_impl<'a>(
                     };
                     // A plane whose regions have their own styles is drawn a region a
                     // primitive, each with its style, for the materials by part.
-                    match face_parts_indexed(g, index, fi, hermite, true)? {
+                    // A face that fails is left out alone, said in a diagnostic, and
+                    // the geometry's other faces kept (lot 2b): one malformed edge
+                    // or trim loop no longer drops a whole wall or ladder. The
+                    // element stays partial, as before, wherever a diagnostic does.
+                    let parts = match face_parts_indexed(g, index, fi, hermite, true) {
+                        Ok(parts) => parts,
+                        Err(e) => {
+                            out.failed_faces += 1;
+                            out.diagnostics
+                                .push(format!("object {oi}: face {fi}: {e:#}"));
+                            continue;
+                        }
+                    };
+                    match parts {
                         Some(parts) => {
                             let face = &g.objects[fi];
                             if let Some(si) = index.resolve(fi, &face.fields["m_pSurf"])? {
@@ -6287,9 +6322,12 @@ mod tests {
         graph_of(json!({"consumed_bytes": 0, "objects": objects, "edges": []}))
     }
 
-    fn refusals(graph: &crate::native_parameters::ObjectGraph, message: &str) -> bool {
+    /// One face refused with `message`, left out alone: the other kept (lot 2b).
+    fn one_face_refused(graph: &crate::native_parameters::ObjectGraph, message: &str) -> bool {
         let meshes = decode(graph);
-        meshes.primitives.is_empty() && meshes.diagnostics.iter().any(|d| d.contains(message))
+        meshes.failed_faces == 1
+            && meshes.primitives.len() == 1
+            && meshes.diagnostics.iter().any(|d| d.contains(message))
     }
 
     fn meshes_both_faces(graph: &crate::native_parameters::ObjectGraph) {
@@ -6314,7 +6352,7 @@ mod tests {
 
     #[test]
     fn shared_curved_edge_beyond_tolerance_refused() {
-        assert!(refusals(
+        assert!(one_face_refused(
             &plane_on_cylinder(2e-3, 0.),
             "shared curved edge leaves adjacent plane"
         ));
@@ -6328,7 +6366,7 @@ mod tests {
 
     #[test]
     fn shared_edge_samples_beyond_tolerance_refused() {
-        assert!(refusals(
+        assert!(one_face_refused(
             &plane_on_cylinder(0., 2e-3),
             "shared edge surface samples disagree"
         ));

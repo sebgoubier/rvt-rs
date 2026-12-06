@@ -217,16 +217,20 @@ fn mesh_elements(
         // here, before `build` calls the progress callback.
         let mut meshes =
             native_saved_mesh::recovery::with_recovery(run.recovery, || match &r.graph {
-                Some(g) => native_saved_mesh::graphics_impl(
-                    g,
-                    &resolver,
-                    run.detail_level,
-                    run.include_hidden,
-                    run.include_filtered,
-                    run.keep_imposter_meshes,
-                    run.pre2023,
-                    run.hermite_surfaces,
-                ),
+                Some(g) => {
+                    crate::native_parametric_mesh::with_viewer_route(run.hermite_surfaces, || {
+                        native_saved_mesh::graphics_impl(
+                            g,
+                            &resolver,
+                            run.detail_level,
+                            run.include_hidden,
+                            run.include_filtered,
+                            run.keep_imposter_meshes,
+                            run.pre2023,
+                            run.hermite_surfaces,
+                        )
+                    })
+                }
                 None => GraphicsMeshes::default(),
             });
         if r.graph.is_none() {
@@ -636,6 +640,30 @@ pub fn extract_in_batches_with_control(
         false,
         visit,
     )
+}
+
+/// The selected elements' graphics at `detail_level` as the viewer meshes them
+/// (`SavedMeshFidelity::hermite_surfaces`, its route for faces), for probes.
+pub fn extract_for_viewer(
+    file: &mut RevitFile,
+    options: &Options,
+    detail_level: i64,
+) -> Result<Vec<SavedElement>> {
+    let mut out = Vec::new();
+    extract_in_batches_with_recovery(
+        file,
+        options,
+        detail_level,
+        &WalkerControl::default(),
+        None,
+        false,
+        true,
+        |element| {
+            out.push(element);
+            Ok(())
+        },
+    )?;
+    Ok(out)
 }
 
 /// [`extract_in_batches_with_control`] under a recovery request, and with the
