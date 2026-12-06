@@ -3897,6 +3897,11 @@ pub struct GraphicsMeshes {
     /// Their source records remain in the native graph; no surface is invented.
     #[serde(default)]
     pub empty_trim_faces: usize,
+    /// Faces with no first loop whose `m_GInfo.m_flags` lacks 0x80000: the
+    /// element's body before it was cut (a wall before its openings and joins),
+    /// kept beside the finished faces and not drawn (lot 2b, to be measured).
+    #[serde(default)]
+    pub uncut_faces: usize,
     pub rejected_filters: usize,
     #[serde(default)]
     pub excluded_visibility_branches: usize,
@@ -3904,6 +3909,16 @@ pub struct GraphicsMeshes {
     pub excluded_non_surface_branches: usize,
     #[serde(default)]
     pub profile_observations: Vec<String>,
+}
+/// Whether a face with no first loop is the element's body before it was cut:
+/// its `m_GInfo.m_flags` lack 0x80000, which every finished face carries. On
+/// Snowdon Towers Architectural 2026 wall 1055450 holds 33 such faces beside its
+/// 22 finished ones, every one of them without a loop, and every finished face
+/// has a loop. A face whose flags cannot be read is not called uncut.
+fn is_uncut_face(face: &crate::native_parameters::GraphObject) -> bool {
+    face.fields["m_GInfo"]["m_flags"]
+        .as_u64()
+        .is_some_and(|flags| flags & 0x80000 == 0)
 }
 /// Decode selected saved graphics. Positions and normals are in the owning
 /// document frame; length units remain Revit internal feet.
@@ -4102,6 +4117,8 @@ pub(crate) fn graphics_impl<'a>(
                                 });
                             if empty_trim.is_observed_empty_trim_face(g, fi) {
                                 out.empty_trim_faces += 1;
+                            } else if is_uncut_face(&g.objects[fi]) {
+                                out.uncut_faces += 1;
                             } else {
                                 out.unbounded_faces += 1;
                             }
@@ -6046,6 +6063,57 @@ mod tests {
         assert_eq!(styles, [7, 7, 8, 8]);
         let total: f64 = meshes.primitives.iter().map(primitive_area).sum();
         assert!((total - 12.).abs() < 1e-9);
+    }
+
+    // A face with no first loop beside a finished one: without 0x80000 in its flags
+    // it is the body before its cut and is set aside as uncut; with it, or with no
+    // flags read, it is a face left unbounded, as before.
+    #[test]
+    fn loopless_face_without_finished_flag_is_uncut() {
+        let with_flags = |flags: Option<u64>| {
+            let mut value = planar_regions_value(
+                &PlanarFace {
+                    loops: vec![polygon_edges(&rect(0., 0., 4., 3.))],
+                    style: 7,
+                },
+                &[],
+            );
+            let objects = value["objects"].as_array_mut().unwrap();
+            let face = objects.len() + 1;
+            let mut fields = serde_json::json!({
+                "m_pFirstLoop": {"pointer_token": 0, "offset": 0},
+                "m_pSurf": {"pointer_token": face + 1, "offset": 0},
+                "m_faceRegions": [], "m_faceFlags_v9": 0, "m_renderStyleId": 7,
+            });
+            if let Some(flags) = flags {
+                fields["m_GInfo"] = serde_json::json!({"m_flags": flags, "m_tag": -1});
+            }
+            objects.push(serde_json::json!({
+                "class_tag": 0, "class_name": "Face", "token": face,
+                "start": 0, "fields_end": 0, "fields": fields,
+            }));
+            objects.push(serde_json::json!({
+                "class_tag": 0, "class_name": "Plane", "token": face + 1,
+                "start": 0, "fields_end": 0,
+                "fields": {"m_origin": [0., 0., 0.], "m_xVec": [1., 0., 0.],
+                           "m_yVec": [0., 1., 0.], "m_orientFlag": true},
+            }));
+            objects[0]["fields"]["m_pFaces"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({"pointer_token": face, "offset": 0}));
+            decode(&graph_of(value))
+        };
+        for (flags, uncut, unbounded) in [(Some(0x8204), 1, 0), (Some(0x88204), 0, 1), (None, 0, 1)]
+        {
+            let meshes = with_flags(flags);
+            assert_eq!(meshes.primitives.len(), 1, "{flags:?}");
+            assert_eq!(
+                (meshes.uncut_faces, meshes.unbounded_faces),
+                (uncut, unbounded),
+                "{flags:?}"
+            );
+        }
     }
 
     // A region that tiles but does not mesh: the disc's last edge borders a face with

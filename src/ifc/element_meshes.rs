@@ -559,7 +559,11 @@ pub(crate) fn visit_elements<'m>(model: &'m IfcModel, mut visit: impl FnMut(Elem
         };
         // RE-53: a layered element is one node per layer, each in its
         // material's colour, all carrying the element's identity.
-        let layered = element_id.and_then(|id| model.element_layers.get(&id));
+        // A body drawn from its saved mesh is Revit's own, its layers already
+        // drawn as its faces' styles: not split again into layer slabs.
+        let layered = element_id
+            .filter(|_| provenance != GeometrySource::SavedMesh)
+            .and_then(|id| model.element_layers.get(&id));
         if let (Some(layers), Some(body)) = (layered, body) {
             let [nx, ny] = layers.exterior_normal;
             let local = [

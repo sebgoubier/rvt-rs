@@ -230,6 +230,16 @@ fn leaves_partial(diagnostic: &str) -> bool {
         && !diagnostic.ends_with(crate::native_graphics_traversal::VIEW_COMPONENT_DIAGNOSTIC)
 }
 
+/// Whether a wall is drawn from its saved mesh rather than its record's extrusion:
+/// where `fidelity` asks for it and the mesh decoded whole, with something to draw
+/// (Scenoptic lot 2b). Its faces before the cut (`GraphicsMeshes::uncut_faces`)
+/// are not a fault of the decode.
+fn draws_wall_from_mesh(fidelity: &SavedMeshFidelity, meshes: &GraphicsMeshes) -> bool {
+    fidelity.walls_from_saved_mesh
+        && !meshes.primitives.is_empty()
+        && partial_refusal(meshes).is_none()
+}
+
 /// Whether a wall's saved mesh failed to decode in a way that can leave out part
 /// of the wall, so its quantities are not read from it (#1947): any diagnostic
 /// [`leaves_partial`] counts but a view-resolved instance, which on every
@@ -418,6 +428,12 @@ pub struct SavedMeshFidelity {
     /// chord or the trim's own points ask more. Off, such a face is refused as an
     /// unsupported surface, as upstream does.
     pub hermite_surfaces: bool,
+    /// Draw a wall from the mesh Revit saved for it wherever that mesh decodes
+    /// whole, in place of the extrusion of its record: the mesh is the wall as
+    /// Revit last drew it, cut by its openings and joins, slanted or bent as it
+    /// is (Scenoptic lot 2b: 1,034 of Snowdon Towers Architectural's 1,078
+    /// walls). Its IFC export would cut the openings a second time: viewer only.
+    pub walls_from_saved_mesh: bool,
 }
 
 impl Default for SavedMeshFidelity {
@@ -428,6 +444,7 @@ impl Default for SavedMeshFidelity {
             part_style_releases: DEFAULT_PART_STYLE_RELEASES.to_vec(),
             accept_partial_coverage: None,
             hermite_surfaces: false,
+            walls_from_saved_mesh: false,
         }
     }
 }
@@ -444,6 +461,7 @@ impl SavedMeshFidelity {
             part_style_releases: vec![2024, 2026],
             accept_partial_coverage: Some(0.8),
             hermite_surfaces: true,
+            walls_from_saved_mesh: true,
         }
     }
 }
@@ -998,7 +1016,13 @@ fn attach_impl(
             }
             return Ok(());
         }
+        let mut wall_body: Option<usize> = None;
         if let Some([index]) = walls.get(&element.identity.element_id).map(Vec::as_slice) {
+            // Lot 2b: the wall drawn from its whole mesh, where the viewer asks.
+            if draws_wall_from_mesh(fidelity, &element.meshes) {
+                report.candidates += 1;
+                wall_body = Some(*index);
+            }
             let held = wall_openings.get(index);
             let frame = held.map_or(WallFrame { turn: 0.0 }, |held| held.frame);
             let boxes: &[OpeningBox] = held.map_or(&[], |held| held.boxes.as_slice());
@@ -1021,7 +1045,7 @@ fn attach_impl(
                 wall_quantities.push((*index, found));
             }
         }
-        let mut mesh_body: Option<[usize; 1]> = None;
+        let mut mesh_body: Option<[usize; 1]> = wall_body.map(|index| [index]);
         if let Some([index]) = beam_lines
             .get(&element.identity.element_id)
             .map(Vec::as_slice)
@@ -1087,7 +1111,12 @@ fn attach_impl(
                 covering_areas.push((*index, area));
             }
         }
-        if let Some(&index) = hosts.get(&element.identity.element_id) {
+        // A wall that embeds a curtain wall is drawn from its whole mesh too
+        // where the viewer asks: the mesh is already less the curtain wall.
+        if let Some(&index) = hosts
+            .get(&element.identity.element_id)
+            .filter(|&&index| wall_body != Some(index))
+        {
             raise_embed_host(model, index, &element.meshes, &mut report);
             return Ok(());
         }
@@ -3159,6 +3188,28 @@ mod tests {
             [10.0, 4.0, 0.0],
             0.8
         ));
+    }
+
+    #[test]
+    fn a_wall_is_drawn_from_its_whole_mesh_for_the_viewer_only() {
+        let whole = GraphicsMeshes {
+            primitives: vec![primitive(1)],
+            uncut_faces: 33,
+            ..Default::default()
+        };
+        assert!(draws_wall_from_mesh(&SavedMeshFidelity::viewer(), &whole));
+        assert!(!draws_wall_from_mesh(&SavedMeshFidelity::default(), &whole));
+        let partial = GraphicsMeshes {
+            primitives: vec![primitive(1)],
+            diagnostics: vec!["object 3: unsupported surface HermiteSurf".into()],
+            ..Default::default()
+        };
+        assert!(!draws_wall_from_mesh(
+            &SavedMeshFidelity::viewer(),
+            &partial
+        ));
+        let empty = GraphicsMeshes::default();
+        assert!(!draws_wall_from_mesh(&SavedMeshFidelity::viewer(), &empty));
     }
 
     fn primitive(render_style_id: i64) -> Primitive {
