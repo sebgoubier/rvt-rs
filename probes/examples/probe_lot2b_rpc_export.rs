@@ -50,6 +50,28 @@ fn main() -> Result<()> {
                 ElementBody::UnitCube => 12,
                 ElementBody::Mesh { indices, .. } => indices.len() / 3,
             };
+            // Two-sidedness: triangles whose three positions another triangle holds
+            // in the opposite order.
+            if let ElementBody::Mesh { positions, indices } = m.body {
+                let key = |i: u32| {
+                    let p = &positions[3 * i as usize..3 * i as usize + 3];
+                    [p[0].to_bits(), p[1].to_bits(), p[2].to_bits()]
+                };
+                let mut seen = std::collections::HashSet::new();
+                for t in indices.chunks_exact(3) {
+                    seen.insert([key(t[0]), key(t[1]), key(t[2])]);
+                }
+                let mut reversed = 0usize;
+                for t in indices.chunks_exact(3) {
+                    let (a, b, c) = (key(t[0]), key(t[1]), key(t[2]));
+                    if seen.contains(&[a, c, b]) || seen.contains(&[c, b, a]) || seen.contains(&[b, a, c]) {
+                        reversed += 1;
+                    }
+                }
+                if low.contains("locust") || low.contains("shrub") {
+                    println!("  two-sided {reversed} of {tris}");
+                }
+            }
             let detail = property_set
                 .as_ref()
                 .and_then(|s| s.properties.iter().find(|p| p.name == "SavedMeshDetail"))

@@ -150,6 +150,9 @@ pub const BUILTIN_CATEGORY_NAMES: &[(i64, &str)] = &[
     (-2_001_140, "Mechanical Equipment"),
     (-2_001_160, "Plumbing Fixtures"),
     (-2_001_180, "Parking"),
+    // Lot 2b: Site, read for the viewer only (`SavedMeshFidelity::site_components`);
+    // not measured on an export, its name is the category's in Revit's English UI.
+    (-2_001_260, "Site"),
     (-2_001_263, "Site: Pads"),
     (-2_001_300, "Structural Foundations"),
     (-2_001_320, "Structural Framing"),
