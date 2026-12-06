@@ -724,7 +724,10 @@ pub fn run_export_with_limits_and_control(
     // file, and the diagnostics report every stop it holds (#1833): a step
     // that reads back what an earlier export memoised stops nowhere itself.
     let stops = crate::budget::Notes::open();
-    let run = run_export_steps(rf, options, limits, control);
+    let run = crate::partition_element_records::with_site_components(
+        options.saved_mesh_fidelity.site_components,
+        || run_export_steps(rf, options, limits, control),
+    );
     rf.keep_budget_stops(stops.close());
     let mut run = run?;
     super::record_work_budget_stops(&mut run.diagnostics, rf.budget_stops());
@@ -1106,6 +1109,7 @@ mod tests {
                 hermite_surfaces: false,
                 walls_from_saved_mesh: false,
                 slabs_from_saved_mesh: false,
+                site_components: false,
                 ..viewer
             },
             SavedMeshFidelity::default()

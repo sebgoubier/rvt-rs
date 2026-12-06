@@ -345,6 +345,37 @@ pub const OST_DUCT_TERMINAL: i64 = -2_008_013;
 pub const OST_FOOD_SERVICE_EQUIPMENT: i64 = -2_001_043;
 /// Autodesk `BuiltInCategory.OST_Planting`.
 pub const OST_PLANTING: i64 = -2_001_360;
+/// Autodesk `BuiltInCategory.OST_Site`: site components (sculptures, benches,
+/// bollards). Not in [`PRODUCT_RECORD_CATEGORIES`]: no export of Revit's was
+/// scored for it. The viewer reads its instances
+/// ([`with_site_components`], Scenoptic lot 2b).
+pub const OST_SITE: i64 = -2_001_260;
+
+thread_local! {
+    /// Whether the product instances read on this thread take the
+    /// [`OST_SITE`] instances too, set by [`with_site_components`].
+    static SITE_COMPONENTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `read` with the [`OST_SITE`] instances read with the products on this
+/// thread or not, restoring the caller's choice after, even when `read`
+/// unwinds.
+pub(crate) fn with_site_components<T>(on: bool, read: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SITE_COMPONENTS.set(self.0);
+        }
+    }
+    let _restore = Restore(SITE_COMPONENTS.replace(on));
+    read()
+}
+
+/// Whether [`with_site_components`] is on for this thread.
+pub(crate) fn site_components_on() -> bool {
+    SITE_COMPONENTS.get()
+}
+
 /// Autodesk `BuiltInCategory.OST_Parking`.
 pub const OST_PARKING: i64 = -2_001_180;
 /// Autodesk `BuiltInCategory.OST_Entourage`.

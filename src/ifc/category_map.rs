@@ -411,6 +411,13 @@ pub const MAPPINGS: &[Mapping] = &[
         ifc_type: "IFCBUILDINGELEMENTPROXY",
         predefined_type: None,
     },
+    // Lot 2b: site components, read for the viewer only
+    // (`SavedMeshFidelity::site_components`).
+    Mapping {
+        revit_class: "Site",
+        ifc_type: "IFCBUILDINGELEMENTPROXY",
+        predefined_type: None,
+    },
     Mapping {
         revit_class: "Parking",
         ifc_type: "IFCBUILDINGELEMENTPROXY",

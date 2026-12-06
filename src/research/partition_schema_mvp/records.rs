@@ -28,7 +28,11 @@ pub fn product_instances_from_partition_records(
     if declared.is_empty() {
         return Ok(Vec::new());
     }
-    let categories: Vec<i64> = PRODUCT_RECORD_CATEGORIES.iter().map(|(c, _)| *c).collect();
+    // Lot 2b: the viewer reads the site components too.
+    let site = crate::partition_element_records::site_components_on()
+        .then_some((crate::partition_element_records::OST_SITE, "Site"));
+    let mut categories: Vec<i64> = PRODUCT_RECORD_CATEGORIES.iter().map(|(c, _)| *c).collect();
+    categories.extend(site.map(|(c, _)| c));
     let records = crate::partition_element_records::scan_category_records_multi(
         rf,
         revit_version,
@@ -44,7 +48,7 @@ pub fn product_instances_from_partition_records(
             .push(record);
     }
     let mut out = Vec::new();
-    for (category, class) in PRODUCT_RECORD_CATEGORIES {
+    for (category, class) in PRODUCT_RECORD_CATEGORIES.into_iter().chain(site) {
         if let Some(records) = by_category.remove(&category) {
             out.extend(instances_from_records(records, class, level_ids));
         }

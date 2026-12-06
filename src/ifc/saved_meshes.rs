@@ -448,6 +448,10 @@ pub struct SavedMeshFidelity {
     /// the mesh carries its shape edits (sloped or warped slabs), its openings
     /// and its joins (Scenoptic lot 2b). Viewer only, as for walls.
     pub slabs_from_saved_mesh: bool,
+    /// Read the instances of the Site category (sculptures, benches,
+    /// bollards) with the other products: no export of Revit's was scored for
+    /// it, so the IFC export leaves them out (Scenoptic lot 2b).
+    pub site_components: bool,
 }
 
 impl Default for SavedMeshFidelity {
@@ -461,6 +465,7 @@ impl Default for SavedMeshFidelity {
             hermite_surfaces: false,
             walls_from_saved_mesh: false,
             slabs_from_saved_mesh: false,
+            site_components: false,
         }
     }
 }
@@ -480,6 +485,7 @@ impl SavedMeshFidelity {
             hermite_surfaces: true,
             walls_from_saved_mesh: true,
             slabs_from_saved_mesh: true,
+            site_components: true,
         }
     }
 }
