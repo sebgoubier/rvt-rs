@@ -795,6 +795,43 @@ mod tests {
         }
     }
 
+    fn two_triangles() -> body_geometry::Mesh {
+        body_geometry::Mesh {
+            vertices: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]],
+            triangles: vec![[0, 1, 2], [1, 3, 2]],
+        }
+    }
+
+    fn run(triangles: usize, material_index: Option<usize>) -> super::super::PartRun {
+        super::super::PartRun {
+            triangles,
+            material_index,
+        }
+    }
+
+    #[test]
+    fn order_by_material_one_named_group_gives_its_span() {
+        let mut mesh = two_triangles();
+        let spans = order_by_material(&mut mesh, &[run(1, Some(3)), run(1, Some(3))]);
+        assert_eq!(
+            spans,
+            [MaterialRun {
+                first: 0,
+                count: 2,
+                material: Some(3),
+            }]
+        );
+        assert_eq!(mesh.triangles, two_triangles().triangles);
+    }
+
+    #[test]
+    fn order_by_material_one_unnamed_group_leaves_the_mesh() {
+        let mut mesh = two_triangles();
+        let spans = order_by_material(&mut mesh, &[run(1, None), run(1, None)]);
+        assert!(spans.is_empty(), "{spans:?}");
+        assert_eq!(mesh.triangles, two_triangles().triangles);
+    }
+
     #[test]
     fn geometry_source_partial() {
         let entity =
