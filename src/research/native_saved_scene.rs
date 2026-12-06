@@ -666,6 +666,32 @@ pub fn extract_for_viewer(
     Ok(out)
 }
 
+/// The selected elements' graphics at `detail_level` as the viewer meshes
+/// them, with the shapes of `GImposter` filters walked when
+/// `keep_imposter_meshes` is set, for probes.
+pub fn extract_for_viewer_with_imposters(
+    file: &mut RevitFile,
+    options: &Options,
+    detail_level: i64,
+    keep_imposter_meshes: bool,
+) -> Result<Vec<SavedElement>> {
+    let mut out = Vec::new();
+    extract_in_batches_with_recovery(
+        file,
+        options,
+        detail_level,
+        &WalkerControl::default(),
+        None,
+        keep_imposter_meshes,
+        true,
+        |element| {
+            out.push(element);
+            Ok(())
+        },
+    )?;
+    Ok(out)
+}
+
 /// [`extract_in_batches_with_control`] under a recovery request, and with the
 /// shapes of a filter the `GImposter` rule sets aside walked when
 /// `keep_imposter_meshes` is set (RE-300; the rendered content of a coarse

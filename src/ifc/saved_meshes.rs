@@ -411,6 +411,13 @@ pub struct SavedMeshFidelity {
     /// `GImposter` filters (RE-300); each body so drawn carries
     /// [`SAVED_MESH_DETAIL_PROPERTY`] = [`SAVED_MESH_DETAIL_COARSE`].
     pub rendered_content_coarse: bool,
+    /// Read again at detail 3, walking the shapes of their `GImposter`
+    /// filters, the planting and entourage candidates whose detail-3 graphics
+    /// draw nothing, before any coarse reading: the shape Revit draws at Fine
+    /// for rendered content is the mesh beside its imposter (a tree's
+    /// silhouette, where detail 1 draws a crown and a trunk). A candidate this
+    /// reading leaves empty goes on to the coarse one.
+    pub rendered_content_fine: bool,
     /// Style every saved part of every element by its own material, opaque
     /// bodies included, not only the see-through parts of doors, windows and
     /// light fixtures (the parts' style is read on `part_style_releases`).
@@ -447,6 +454,7 @@ impl Default for SavedMeshFidelity {
     fn default() -> Self {
         Self {
             rendered_content_coarse: false,
+            rendered_content_fine: false,
             part_materials_all: false,
             part_style_releases: DEFAULT_PART_STYLE_RELEASES.to_vec(),
             accept_partial_coverage: None,
@@ -465,6 +473,7 @@ impl SavedMeshFidelity {
     pub fn viewer() -> Self {
         Self {
             rendered_content_coarse: true,
+            rendered_content_fine: true,
             part_materials_all: true,
             part_style_releases: vec![2024, 2026],
             accept_partial_coverage: Some(0.8),
@@ -1030,7 +1039,7 @@ fn attach_impl(
             .ok()
             .and_then(|id| categories.get(&id).copied().flatten());
         if !coarse
-            && fidelity.rendered_content_coarse
+            && (fidelity.rendered_content_coarse || fidelity.rendered_content_fine)
             && element.meshes.primitives.is_empty()
             && by_id.contains_key(&element.identity.element_id)
             && !hosts.contains_key(&element.identity.element_id)
@@ -1354,7 +1363,53 @@ fn attach_impl(
         fidelity.hermite_surfaces,
         |element| place(element, false),
     )?;
-    let coarse_ids = coarse_retry.take();
+    // Lot 2b: the candidates read again at detail 3 with their imposters'
+    // shapes; one this reading leaves empty is set aside again by `place` for
+    // the coarse reading, as is every candidate it does not reach.
+    let fine_ids = coarse_retry.take();
+    if fidelity.rendered_content_fine && !fine_ids.is_empty() {
+        let fine_options = crate::native_document::Options {
+            selected_ids: fine_ids.clone(),
+            ..options.clone()
+        };
+        let mut visited = BTreeSet::new();
+        let fine = crate::native_saved_scene::extract_in_batches_with_recovery(
+            rf,
+            &fine_options,
+            3,
+            control,
+            recovery,
+            true,
+            fidelity.hermite_surfaces,
+            |element| {
+                visited.insert(element.identity.element_id);
+                place(element, false)
+            },
+        );
+        if let Err(error) = fine {
+            let cancelled = control.check().is_err()
+                || matches!(
+                    error.downcast_ref::<crate::Error>(),
+                    Some(crate::Error::Cancelled)
+                );
+            if cancelled {
+                return Err(error);
+            }
+        }
+        coarse_retry
+            .borrow_mut()
+            .extend(fine_ids.difference(&visited).copied());
+    } else {
+        coarse_retry.borrow_mut().extend(fine_ids);
+    }
+    let mut coarse_ids = coarse_retry.take();
+    // Without the coarse reading, the candidates left keep their boxes as at
+    // detail 3 (no primitive).
+    let unread = if fidelity.rendered_content_coarse {
+        BTreeSet::new()
+    } else {
+        std::mem::take(&mut coarse_ids)
+    };
     if !coarse_ids.is_empty() {
         let coarse_options = crate::native_document::Options {
             selected_ids: coarse_ids.clone(),
@@ -1397,6 +1452,15 @@ fn attach_impl(
             if let Some(indices) = by_id.get(id) {
                 refusals.extend(indices.iter().map(|index| (*index, reason.clone())));
             }
+        }
+    }
+    for id in &unread {
+        if let Some(indices) = by_id.get(id) {
+            refusals.extend(
+                indices
+                    .iter()
+                    .map(|index| (*index, SAVED_MESH_NO_MESH.to_string())),
+            );
         }
     }
     drop_column_box_quantities(model, &column_volumes);
