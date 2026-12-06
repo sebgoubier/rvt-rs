@@ -92,7 +92,33 @@ pub enum ElementBody<'a> {
 
 /// Visit every mesh the glTF export draws for `model`, in `model.entities`
 /// order. See the [module documentation](self) for what is visited.
-pub fn for_each_element_mesh(model: &IfcModel, mut f: impl FnMut(ElementMesh<'_>)) {
+pub fn for_each_element_mesh(model: &IfcModel, f: impl FnMut(ElementMesh<'_>)) {
+    for_each_element_mesh_with(model, &MeshColours::default(), f);
+}
+
+/// How [`for_each_element_mesh_with`] colours what the file gives no colour.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MeshColours {
+    /// An opaque body, or part, with no material of its own (a part whose
+    /// render style is the category's, `-1`, or names no material read) is drawn
+    /// in one neutral grey, [`UNSTYLED_NEUTRAL`], rather than its category's
+    /// colour: the category palette tells classes apart, which a viewer of the
+    /// building as Revit draws it does not ask for (Scenoptic lot 2b). The
+    /// translucent categories (windows, curtain panels, spaces) keep their
+    /// colour and alpha.
+    pub unstyled_neutral: bool,
+}
+
+/// The sRGB grey [`MeshColours::unstyled_neutral`] draws in: the category
+/// palette's own neutral ([`category_colour`]'s default).
+pub const UNSTYLED_NEUTRAL: u32 = 0xB2B4B8;
+
+/// [`for_each_element_mesh`], colouring as `colours` asks.
+pub fn for_each_element_mesh_with(
+    model: &IfcModel,
+    colours: &MeshColours,
+    mut f: impl FnMut(ElementMesh<'_>),
+) {
     visit_elements(model, |draw| {
         let Some(geometry) = &draw.geometry else {
             return;
@@ -119,13 +145,36 @@ pub fn for_each_element_mesh(model: &IfcModel, mut f: impl FnMut(ElementMesh<'_>
                 element_id: draw.element_id,
                 matrix: draw.matrix,
                 body,
-                color: material_for(&part.material, model)
-                    .pbr_metallic_roughness
-                    .base_color_factor,
+                color: mesh_colour(&part.material, model, colours),
                 provenance: draw.provenance,
             });
         }
     });
+}
+
+/// The linear RGBA a part is drawn in: its material's, or the neutral grey
+/// where `colours` asks it for an opaque part with no material of its own.
+fn mesh_colour(key: &MaterialKey<'_>, model: &IfcModel, colours: &MeshColours) -> [f32; 4] {
+    let factor = material_for(key, model)
+        .pbr_metallic_roughness
+        .base_color_factor;
+    let unstyled = match key {
+        MaterialKey::Category(ifc_type) => category_colour(ifc_type).1 >= 1.0,
+        MaterialKey::OpaqueCategory(_) => true,
+        MaterialKey::Model(_) | MaterialKey::CategoryAlpha(..) | MaterialKey::Layer(..) => false,
+    };
+    if !(colours.unstyled_neutral && unstyled) {
+        return factor;
+    }
+    let linear = |shift: u32| {
+        let c = ((UNSTYLED_NEUTRAL >> shift) & 0xff) as f32 / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    [linear(16), linear(8), linear(0), 1.0]
 }
 
 // ---- The walk `build_gltf` and `for_each_element_mesh` share ----
@@ -771,6 +820,31 @@ pub(crate) fn order_by_material(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unstyled_neutral_greys_opaque_category_colours_only() {
+        let model = IfcModel::default();
+        let neutral = MeshColours {
+            unstyled_neutral: true,
+        };
+        let upstream = MeshColours::default();
+        let grey = mesh_colour(&MaterialKey::Category("IFCCOLUMN"), &model, &neutral);
+        assert_eq!(grey[3], 1.0);
+        assert!((grey[0] - grey[1]).abs() < 0.02 && (grey[1] - grey[2]).abs() < 0.03);
+        assert_eq!(
+            mesh_colour(&MaterialKey::OpaqueCategory("IFCDOOR"), &model, &neutral),
+            grey
+        );
+        // Upstream colours keep the category palette.
+        assert_ne!(
+            mesh_colour(&MaterialKey::Category("IFCCOLUMN"), &model, &upstream),
+            grey
+        );
+        // A translucent category keeps its colour and alpha.
+        let window = mesh_colour(&MaterialKey::Category("IFCWINDOW"), &model, &neutral);
+        assert!(window[3] < 1.0);
+        assert_ne!(window[..3], grey[..3]);
+    }
     use crate::ifc::entities::{Property, PropertySet, PropertyValue};
 
     fn element_with_source(source: &str) -> IfcEntity {

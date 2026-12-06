@@ -225,19 +225,21 @@ fn is_partial(meshes: &GraphicsMeshes) -> bool {
 }
 
 /// Whether a decoder diagnostic leaves its mesh partial (see [`is_partial`]).
+/// The Revit classes of the hosts drawn from their saved mesh by
+/// `SavedMeshFidelity::slabs_from_saved_mesh`.
+const SLAB_BODY_CLASSES: [&str; 3] = ["Floor", "Ceiling", "Roof"];
+
 fn leaves_partial(diagnostic: &str) -> bool {
     !diagnostic.ends_with(crate::native_graphics_traversal::NESTED_DETAIL_FILTER_DIAGNOSTIC)
         && !diagnostic.ends_with(crate::native_graphics_traversal::VIEW_COMPONENT_DIAGNOSTIC)
 }
 
-/// Whether a wall is drawn from its saved mesh rather than its record's extrusion:
-/// where `fidelity` asks for it and the mesh decoded whole, with something to draw
-/// (Scenoptic lot 2b). Its faces before the cut (`GraphicsMeshes::uncut_faces`)
-/// are not a fault of the decode.
-fn draws_wall_from_mesh(fidelity: &SavedMeshFidelity, meshes: &GraphicsMeshes) -> bool {
-    fidelity.walls_from_saved_mesh
-        && !meshes.primitives.is_empty()
-        && partial_refusal(meshes).is_none()
+/// Whether a wall, floor, ceiling or roof is drawn from its saved mesh rather
+/// than its record's extrusion: where the fidelity asks for it (`asked`) and the
+/// mesh decoded whole, with something to draw (Scenoptic lot 2b). Its faces
+/// before the cut (`GraphicsMeshes::uncut_faces`) are not a fault of the decode.
+fn draws_from_whole_mesh(asked: bool, meshes: &GraphicsMeshes) -> bool {
+    asked && !meshes.primitives.is_empty() && partial_refusal(meshes).is_none()
 }
 
 /// Whether a wall's saved mesh failed to decode in a way that can leave out part
@@ -434,6 +436,11 @@ pub struct SavedMeshFidelity {
     /// is (Scenoptic lot 2b: 1,034 of Snowdon Towers Architectural's 1,078
     /// walls). Its IFC export would cut the openings a second time: viewer only.
     pub walls_from_saved_mesh: bool,
+    /// Draw a floor, ceiling or roof from the mesh Revit saved for it wherever
+    /// that mesh decodes whole, in place of the extrusion of its sketch outline:
+    /// the mesh carries its shape edits (sloped or warped slabs), its openings
+    /// and its joins (Scenoptic lot 2b). Viewer only, as for walls.
+    pub slabs_from_saved_mesh: bool,
 }
 
 impl Default for SavedMeshFidelity {
@@ -445,6 +452,7 @@ impl Default for SavedMeshFidelity {
             accept_partial_coverage: None,
             hermite_surfaces: false,
             walls_from_saved_mesh: false,
+            slabs_from_saved_mesh: false,
         }
     }
 }
@@ -462,6 +470,7 @@ impl SavedMeshFidelity {
             accept_partial_coverage: Some(0.8),
             hermite_surfaces: true,
             walls_from_saved_mesh: true,
+            slabs_from_saved_mesh: true,
         }
     }
 }
@@ -813,6 +822,45 @@ fn attach_impl(
             walls.entry(id).or_default().push(index);
         }
     }
+    // Lot 2b: the floors, ceilings and roofs no other rule takes, drawn from
+    // their whole saved mesh where the viewer asks. A Tag carried by several
+    // entities (a slab's pieces) is left as it is.
+    let mut slab_bodies: BTreeMap<u64, usize> = BTreeMap::new();
+    if fidelity.slabs_from_saved_mesh {
+        let mut shared: BTreeSet<u64> = BTreeSet::new();
+        for (index, entity) in model.entities.iter().enumerate() {
+            if wholes.contains(&index) {
+                continue;
+            }
+            let IfcEntity::BuildingElement {
+                ifc_type,
+                type_guid: Some(tag),
+                property_set: Some(set),
+                location_feet: Some(_),
+                ..
+            } = entity
+            else {
+                continue;
+            };
+            if !SLAB_BODY_CLASSES
+                .iter()
+                .any(|class| has_text_property(set, "RevitClass", class))
+                || !scope.includes(ifc_type)
+            {
+                continue;
+            }
+            let Ok(id) = tag.parse::<u64>() else {
+                continue;
+            };
+            if by_id.contains_key(&id) || shared.contains(&id) {
+                continue;
+            }
+            if slab_bodies.insert(id, index).is_some() {
+                slab_bodies.remove(&id);
+                shared.insert(id);
+            }
+        }
+    }
     // RE-423: the beams drawn along their location line, whose base quantities
     // their saved mesh gives, whether or not the beam's own body is drawn from
     // it: that body is the extrusion of a resolved section and stays so, as a
@@ -897,6 +945,7 @@ fn attach_impl(
     if by_id.is_empty()
         && hosts.is_empty()
         && walls.is_empty()
+        && slab_bodies.is_empty()
         && beam_lines.is_empty()
         && column_rectangles.is_empty()
         && ceilings.is_empty()
@@ -912,6 +961,7 @@ fn attach_impl(
             .keys()
             .chain(hosts.keys())
             .chain(walls.keys())
+            .chain(slab_bodies.keys())
             .chain(beam_lines.keys())
             .chain(column_rectangles.keys())
             .chain(ceilings.keys())
@@ -1019,7 +1069,7 @@ fn attach_impl(
         let mut wall_body: Option<usize> = None;
         if let Some([index]) = walls.get(&element.identity.element_id).map(Vec::as_slice) {
             // Lot 2b: the wall drawn from its whole mesh, where the viewer asks.
-            if draws_wall_from_mesh(fidelity, &element.meshes) {
+            if draws_from_whole_mesh(fidelity.walls_from_saved_mesh, &element.meshes) {
                 report.candidates += 1;
                 wall_body = Some(*index);
             }
@@ -1046,6 +1096,13 @@ fn attach_impl(
             }
         }
         let mut mesh_body: Option<[usize; 1]> = wall_body.map(|index| [index]);
+        // Lot 2b: a floor, ceiling or roof drawn from its whole mesh.
+        if let Some(&index) = slab_bodies.get(&element.identity.element_id) {
+            if draws_from_whole_mesh(fidelity.slabs_from_saved_mesh, &element.meshes) {
+                report.candidates += 1;
+                mesh_body = Some([index]);
+            }
+        }
         if let Some([index]) = beam_lines
             .get(&element.identity.element_id)
             .map(Vec::as_slice)
@@ -3197,19 +3254,29 @@ mod tests {
             uncut_faces: 33,
             ..Default::default()
         };
-        assert!(draws_wall_from_mesh(&SavedMeshFidelity::viewer(), &whole));
-        assert!(!draws_wall_from_mesh(&SavedMeshFidelity::default(), &whole));
+        let viewer = SavedMeshFidelity::viewer();
+        let upstream = SavedMeshFidelity::default();
+        assert!(draws_from_whole_mesh(viewer.walls_from_saved_mesh, &whole));
+        assert!(draws_from_whole_mesh(viewer.slabs_from_saved_mesh, &whole));
+        assert!(!draws_from_whole_mesh(
+            upstream.walls_from_saved_mesh,
+            &whole
+        ));
+        assert!(!draws_from_whole_mesh(
+            upstream.slabs_from_saved_mesh,
+            &whole
+        ));
         let partial = GraphicsMeshes {
             primitives: vec![primitive(1)],
             diagnostics: vec!["object 3: unsupported surface HermiteSurf".into()],
             ..Default::default()
         };
-        assert!(!draws_wall_from_mesh(
-            &SavedMeshFidelity::viewer(),
+        assert!(!draws_from_whole_mesh(
+            viewer.walls_from_saved_mesh,
             &partial
         ));
         let empty = GraphicsMeshes::default();
-        assert!(!draws_wall_from_mesh(&SavedMeshFidelity::viewer(), &empty));
+        assert!(!draws_from_whole_mesh(viewer.walls_from_saved_mesh, &empty));
     }
 
     fn primitive(render_style_id: i64) -> Primitive {

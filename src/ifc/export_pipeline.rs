@@ -12,8 +12,7 @@
 
 use super::saved_meshes::{
     SavedMeshFidelity, SavedMeshLimits, SavedMeshScope, attach_scoped_with_fidelity_and_control,
-    default_scope,
-    note_not_offered,
+    default_scope, note_not_offered,
 };
 use super::{
     DiagnosticRvtDocExporter, ExportDiagnostics, ExportQualityMode, IfcModel, PlaceholderExporter,
@@ -1102,6 +1101,8 @@ mod tests {
                 part_style_releases: SavedMeshFidelity::default().part_style_releases,
                 accept_partial_coverage: None,
                 hermite_surfaces: false,
+                walls_from_saved_mesh: false,
+                slabs_from_saved_mesh: false,
                 ..viewer
             },
             SavedMeshFidelity::default()
