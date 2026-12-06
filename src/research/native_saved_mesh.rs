@@ -2428,15 +2428,18 @@ fn regions_tile_within(
 /// the face and any region can have holes) only has its area split (RE-329). The
 /// face is drawn whole, unless a region has a render style other than the face's
 /// (the glass porthole of a washer's front, the two finishes of a window's frame,
-/// Snowdon Towers Architectural 2026): then the regions are returned, in the
-/// face's order, for [`face_parts_indexed`] to draw each with its own style where
-/// it is asked to. Anything else keeps the face refused.
+/// Snowdon Towers Architectural 2026): then, where `styles` asks it (the drawing
+/// of [`face_parts_indexed`] by region), the regions are returned, in the face's
+/// order, to be drawn each with its own style. Without `styles` the regions' styles
+/// are not read at all, so that one which cannot be read refuses nothing. Anything
+/// else keeps the face refused.
 fn plane_regions_tile(
     g: &ObjectGraph,
     index: &PointerIndex<'_>,
     fi: usize,
     plane: usize,
     regions: &[Fv],
+    styles: bool,
     work: &mut u64,
 ) -> Result<Vec<usize>> {
     let basis = |si: usize| -> Result<[[f64; 3]; 3]> {
@@ -2473,7 +2476,7 @@ fn plane_regions_tile(
         Ok(rings)
     };
     let parent_basis = basis(plane)?;
-    let parent_style = style(fi)?;
+    let parent_style = if styles { Some(style(fi)?) } else { None };
     let parent = rings_of(fi)?;
     ensure!(regions.len() <= 256, FACE_REGIONS);
     let mut listed = BTreeSet::new();
@@ -2503,7 +2506,9 @@ fn plane_regions_tile(
                 .all(|(a, b)| (a - b).abs() <= 1e-9),
             FACE_REGIONS
         );
-        own_style |= style(ri)? != parent_style;
+        if let Some(parent_style) = parent_style {
+            own_style |= style(ri)? != parent_style;
+        }
         order.push(ri);
         outlines.push(rings_of(ri)?);
     }
@@ -2614,7 +2619,7 @@ fn face_parts_indexed(
     let own_regions = if regions.is_empty() {
         Vec::new()
     } else {
-        plane_regions_tile(g, index, fi, pi, regions, &mut work)?
+        plane_regions_tile(g, index, fi, pi, regions, per_region, &mut work)?
     };
     let x = point::<3>(&p.fields["m_xVec"])?;
     let y = point::<3>(&p.fields["m_yVec"])?;
@@ -2632,21 +2637,39 @@ fn face_parts_indexed(
     for v in &mut normal {
         *v /= if orient { norm } else { -norm }
     }
-    let mut points = 0;
     if per_region && !own_regions.is_empty() {
         // Each region on its own plane (the face's basis within 1e-9), facing as the
-        // face does; all of them share the face's budgets.
-        return own_regions
+        // face does; all of them share the face's budgets, the tiling's work included.
+        let mut region_work = work;
+        let mut region_points = 0;
+        let parts = own_regions
             .iter()
             .map(|&ri| {
                 let first = index
                     .resolve(ri, &g.objects[ri].fields["m_pFirstLoop"])?
                     .context(FACE_REGIONS)?;
-                plane_face_mesh(g, index, ri, first, orient, normal, &mut work, &mut points)
+                plane_face_mesh(
+                    g,
+                    index,
+                    ri,
+                    first,
+                    orient,
+                    normal,
+                    &mut region_work,
+                    &mut region_points,
+                )
             })
-            .collect::<Result<Vec<_>>>()
-            .map(Some);
+            .collect::<Result<Vec<_>>>();
+        if let Ok(parts) = parts {
+            return Ok(Some(parts));
+        }
+        // A region that does not mesh (its boundaries shared with the others are
+        // counted twice, the tiling's work is carried) never refuses the face this
+        // capacity, which has no option, drew before: the face is drawn whole, its
+        // budgets fresh.
+        work = 0;
     }
+    let mut points = 0;
     Ok(Some(vec![plane_face_mesh(
         g,
         index,
@@ -5673,6 +5696,15 @@ mod tests {
         parent: &PlanarFace,
         regions: &[PlanarFace],
     ) -> crate::native_parameters::ObjectGraph {
+        graph_of(planar_regions_value(parent, regions))
+    }
+
+    fn graph_of(value: serde_json::Value) -> crate::native_parameters::ObjectGraph {
+        serde_json::from_value(value).expect("generated planar regions graph")
+    }
+
+    // [`planar_regions_graph`] as JSON, for a test to change before it is read.
+    fn planar_regions_value(parent: &PlanarFace, regions: &[PlanarFace]) -> serde_json::Value {
         use serde_json::{Value, json};
         let reference = |index: Option<usize>| json!({"pointer_token": index.map_or(0, |i| i + 1), "offset": 0});
         let faces: Vec<&PlanarFace> = std::iter::once(parent).chain(regions).collect();
@@ -5757,8 +5789,7 @@ mod tests {
                 })
             })
             .collect();
-        serde_json::from_value(json!({"consumed_bytes": 0, "objects": objects, "edges": []}))
-            .expect("generated planar regions graph")
+        json!({"consumed_bytes": 0, "objects": objects, "edges": []})
     }
 
     // The area of a decoded primitive in the plane z = 0, every triangle facing +z.
@@ -5777,9 +5808,13 @@ mod tests {
     // The washer's front (Snowdon Towers Architectural 2026): a parent of one loop,
     // a region with a hole (loops of 4 and 2 edges) and the disc that fills it.
     fn washer_front(disc_style: i64) -> crate::native_parameters::ObjectGraph {
+        graph_of(washer_front_value(disc_style))
+    }
+
+    fn washer_front_value(disc_style: i64) -> serde_json::Value {
         let outline = rect(0., 0., 4., 3.);
         let porthole = disc_edges([2., 1.5], 1.);
-        planar_regions_graph(
+        planar_regions_value(
             &PlanarFace {
                 loops: vec![polygon_edges(&outline)],
                 style: 7,
@@ -5941,5 +5976,56 @@ mod tests {
         assert_eq!(styles, [7, 7, 8, 8]);
         let total: f64 = meshes.primitives.iter().map(primitive_area).sum();
         assert!((total - 12.).abs() < 1e-9);
+    }
+
+    // A region that tiles but does not mesh: the disc's last edge borders a face with
+    // no surface, which the plane's side of an edge reads to refine it and the tiling
+    // does not. The face is drawn whole, as before regions were drawn one by one.
+    #[test]
+    fn face_regions_region_failure_falls_back_to_parent() {
+        let mut value = washer_front_value(9);
+        let objects = value["objects"].as_array_mut().unwrap();
+        let broken = objects.len();
+        objects.push(serde_json::json!({
+            "class_tag": 0, "class_name": "Face", "token": broken + 1,
+            "start": 0, "fields_end": 0,
+            "fields": {
+                "m_pFirstLoop": {"pointer_token": 0, "offset": 0},
+                "m_pSurf": {"pointer_token": 0, "offset": 0},
+                "m_faceRegions": [], "m_faceFlags_v9": 0, "m_renderStyleId": 9,
+            },
+        }));
+        let last_edge = objects
+            .iter()
+            .rposition(|o| o["class_name"] == "Edge")
+            .unwrap();
+        objects[last_edge]["fields"]["m_pFace"][1] =
+            serde_json::json!({"pointer_token": broken + 1, "offset": 0});
+        let graph = graph_of(value);
+        let meshes = decode(&graph);
+        assert!(meshes.diagnostics.is_empty(), "{:?}", meshes.diagnostics);
+        let [mesh] = meshes.primitives.as_slice() else {
+            panic!("one primitive expected: {}", meshes.primitives.len());
+        };
+        assert_eq!(mesh.render_style_id, 7);
+        assert!((primitive_area(mesh) - 12.).abs() < 1e-9);
+    }
+
+    // `face()` (and the symbols' cuts it serves) draws the face whole, whatever its
+    // regions' styles, and does not read them: one that cannot be read refuses nothing.
+    #[test]
+    fn face_keeps_the_whole_parent_and_does_not_read_region_styles() {
+        let mesh = super::face(&washer_front(9), 1).unwrap().unwrap();
+        assert_eq!(mesh.render_style_id, 7);
+        let mut value = washer_front_value(9);
+        let objects = value["objects"].as_array_mut().unwrap();
+        let disc = objects
+            .iter()
+            .rposition(|o| o["class_name"] == "Face")
+            .unwrap();
+        objects[disc]["fields"]["m_renderStyleId"] = serde_json::json!("unreadable");
+        let mesh = super::face(&graph_of(value), 1).unwrap().unwrap();
+        assert_eq!(mesh.render_style_id, 7);
+        assert_eq!(mesh.vertices.len(), 4);
     }
 }
