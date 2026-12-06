@@ -2490,7 +2490,8 @@ fn regions_fit_within(
 /// Snowdon Towers Architectural 2026): then, where `styles` asks it (the drawing
 /// of [`face_parts_indexed`] by region), the regions are returned, in the face's
 /// order, to be drawn each with its own style. Without `styles` the regions' styles
-/// are not read at all, so that one which cannot be read refuses nothing. Regions that
+/// are not read at all, so that one which cannot be read refuses nothing; with it, a
+/// style that cannot be read splits nothing and refuses nothing either. Regions that
 /// only cover the face, reaching past it ([`RegionFit::Cover`]), leave it drawn whole,
 /// whatever their styles. Anything else keeps the face refused.
 fn plane_regions_tile(
@@ -2536,7 +2537,9 @@ fn plane_regions_tile(
         Ok(rings)
     };
     let parent_basis = basis(plane)?;
-    let parent_style = if styles { Some(style(fi)?) } else { None };
+    // A style that cannot be read never splits the face and refuses nothing: the
+    // parent's is compared as it is (none read), a region's only where it reads.
+    let parent_style = if styles { style(fi).ok() } else { None };
     let parent = rings_of(fi)?;
     ensure!(regions.len() <= 256, FACE_REGIONS);
     let mut listed = BTreeSet::new();
@@ -2566,8 +2569,10 @@ fn plane_regions_tile(
                 .all(|(a, b)| (a - b).abs() <= 1e-9),
             FACE_REGIONS
         );
-        if let Some(parent_style) = parent_style {
-            own_style |= style(ri)? != parent_style;
+        if styles {
+            own_style |= style(ri)
+                .ok()
+                .is_some_and(|region_style| Some(region_style) != parent_style);
         }
         order.push(ri);
         outlines.push(rings_of(ri)?);
@@ -6092,6 +6097,26 @@ mod tests {
         let mesh = super::face(&graph_of(value), 1).unwrap().unwrap();
         assert_eq!(mesh.render_style_id, 7);
         assert_eq!(mesh.vertices.len(), 4);
+    }
+
+    // Drawn region by region, a region whose style cannot be read never splits the face
+    // and refuses nothing: the face is drawn whole, with its own style.
+    #[test]
+    fn face_regions_unreadable_region_style_draws_the_whole_face() {
+        let mut value = washer_front_value(9);
+        let objects = value["objects"].as_array_mut().unwrap();
+        let disc = objects
+            .iter()
+            .rposition(|o| o["class_name"] == "Face")
+            .unwrap();
+        objects[disc]["fields"]["m_renderStyleId"] = serde_json::json!("unreadable");
+        let meshes = decode(&graph_of(value));
+        assert!(meshes.diagnostics.is_empty(), "{:?}", meshes.diagnostics);
+        let [mesh] = meshes.primitives.as_slice() else {
+            panic!("one primitive expected: {}", meshes.primitives.len());
+        };
+        assert_eq!(mesh.render_style_id, 7);
+        assert!((primitive_area(mesh) - 12.).abs() < 1e-9);
     }
 
     // A generated graph of one `Geometry` holding a quarter disc on a plane and the
