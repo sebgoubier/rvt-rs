@@ -2391,6 +2391,7 @@ fn shared_area_of(a: &[Triangle], b: &[Triangle], work: &mut usize) -> Result<f6
 /// the bounds allow, does not tile. Testing a region's vertices against the parent
 /// costs the product of their counts, which is charged to `work`, the face's counter
 /// ([`PLANAR_WORK_BUDGET`]): a face past it does not tile (#1770).
+#[cfg(test)]
 fn regions_tile(
     parent: &[Vec<[f64; 2]>],
     regions: &[&[Vec<[f64; 2]>]],
@@ -2401,6 +2402,7 @@ fn regions_tile(
 }
 
 /// [`regions_tile`] with the work it may charge to `face_work` given as `budget`.
+#[cfg(test)]
 fn regions_tile_within(
     parent: &[Vec<[f64; 2]>],
     regions: &[&[Vec<[f64; 2]>]],
@@ -2408,51 +2410,77 @@ fn regions_tile_within(
     face_work: &mut u64,
     budget: u64,
 ) -> bool {
+    regions_fit_within(parent, regions, tolerance, face_work, budget) == Some(RegionFit::Tile)
+}
+
+/// How a face's regions split it ([`regions_fit_within`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegionFit {
+    /// They tile it ([`regions_tile`]).
+    Tile,
+    /// They cover it, with no two sharing area anywhere, but some reach past it: the
+    /// face's own rings are narrower than its regions' (the washer's front of Snowdon
+    /// Towers Architectural 2026 is 0.104 ft narrower than the region around its
+    /// porthole, on one side). The parts of the regions inside the face add up to its
+    /// area, so the face, drawn whole, is what they split.
+    Cover,
+}
+
+/// Whether `regions` tile `parent` ([`regions_tile`]), or, failing that, cover it
+/// ([`RegionFit::Cover`]): no two regions share area, and the areas each shares
+/// with the parent add up to the parent's. `None` where they do neither, or past the
+/// bounds and budget of [`regions_tile`], which are charged the same.
+fn regions_fit_within(
+    parent: &[Vec<[f64; 2]>],
+    regions: &[&[Vec<[f64; 2]>]],
+    tolerance: f64,
+    face_work: &mut u64,
+    budget: u64,
+) -> Option<RegionFit> {
     if regions.len() > 256 {
-        return false;
+        return None;
     }
-    let Ok((parent_triangles, parent_area)) = triangles_of(parent) else {
-        return false;
-    };
+    let (parent_triangles, parent_area) = triangles_of(parent).ok()?;
     let area_tolerance = tolerance * parent_area.max(1e-6);
     let parent_points = parent.iter().map(Vec::len).sum::<usize>() as u64;
     let mut tiles: Vec<Vec<Triangle>> = Vec::new();
+    // Every region inside the parent (its vertices and its area), as a tiling asks.
+    let mut within = true;
     let mut covered = 0.;
+    let mut covered_inside = 0.;
     let mut work = 0usize;
     for outline in regions {
         let points = outline.iter().map(Vec::len).sum::<usize>() as u64;
         *face_work = face_work.saturating_add(points.saturating_mul(parent_points));
         if *face_work > budget {
-            return false;
+            return None;
         }
-        if !outline
+        within &= outline
             .iter()
             .flatten()
-            .all(|&p| inside_or_on(p, parent, tolerance))
-        {
-            return false;
-        }
-        let Ok((tile, tile_area)) = triangles_of(outline) else {
-            return false;
-        };
-        let Ok(inside_area) = shared_area_of(&tile, &parent_triangles, &mut work) else {
-            return false;
-        };
-        if (inside_area - tile_area).abs() > area_tolerance {
-            return false;
-        }
+            .all(|&p| inside_or_on(p, parent, tolerance));
+        let (tile, tile_area) = triangles_of(outline).ok()?;
+        let inside_area = shared_area_of(&tile, &parent_triangles, &mut work).ok()?;
+        within &= (inside_area - tile_area).abs() <= area_tolerance;
         covered += tile_area;
+        covered_inside += inside_area;
         tiles.push(tile);
     }
     for (i, a) in tiles.iter().enumerate() {
         for b in &tiles[i + 1..] {
             match shared_area_of(a, b, &mut work) {
                 Ok(shared) if shared <= area_tolerance => {}
-                _ => return false,
+                _ => return None,
             }
         }
     }
-    (covered - parent_area).abs() <= area_tolerance
+    if within && (covered - parent_area).abs() <= area_tolerance {
+        Some(RegionFit::Tile)
+    } else if (covered_inside - parent_area).abs() <= area_tolerance {
+        Some(RegionFit::Cover)
+    } else {
+        None
+    }
 }
 /// A plane face whose regions are further plane faces on the same plane, each
 /// with no regions of its own, listed once, that tile its area (`regions_tile`;
@@ -2462,8 +2490,9 @@ fn regions_tile_within(
 /// Snowdon Towers Architectural 2026): then, where `styles` asks it (the drawing
 /// of [`face_parts_indexed`] by region), the regions are returned, in the face's
 /// order, to be drawn each with its own style. Without `styles` the regions' styles
-/// are not read at all, so that one which cannot be read refuses nothing. Anything
-/// else keeps the face refused.
+/// are not read at all, so that one which cannot be read refuses nothing. Regions that
+/// only cover the face, reaching past it ([`RegionFit::Cover`]), leave it drawn whole,
+/// whatever their styles. Anything else keeps the face refused.
 fn plane_regions_tile(
     g: &ObjectGraph,
     index: &PointerIndex<'_>,
@@ -2544,17 +2573,22 @@ fn plane_regions_tile(
         outlines.push(rings_of(ri)?);
     }
     let rings: Vec<&[Vec<[f64; 2]>]> = outlines.iter().map(Vec::as_slice).collect();
-    let tiles = regions_tile(&parent, &rings, 1e-7, work);
+    let fit = regions_fit_within(&parent, &rings, 1e-7, work, PLANAR_WORK_BUDGET);
     // A face the budget stopped says so, as every other planar face does.
-    ensure!(
-        tiles,
+    let fit = fit.with_context(|| {
         if *work > PLANAR_WORK_BUDGET {
             PLANAR_BUDGET_EXCEEDED
         } else {
             FACE_REGIONS
         }
-    );
-    Ok(if own_style { order } else { Vec::new() })
+    })?;
+    // Regions that reach past the face would leave it, drawn alone: the face is drawn
+    // whole, with its own style.
+    Ok(if own_style && fit == RegionFit::Tile {
+        order
+    } else {
+        Vec::new()
+    })
 }
 /// Returns no mesh for a face with no trimming boundary (an auxiliary surface).
 pub fn face(g: &ObjectGraph, fi: usize) -> Result<Option<FaceMesh>> {
@@ -6205,5 +6239,101 @@ mod tests {
             &plane_on_cylinder(0., 2e-3),
             "shared edge surface samples disagree"
         ));
+    }
+
+    // The washer's front as Snowdon Towers Architectural 2026 saves it: the face is
+    // narrower than the region around the porthole, by `left` (0.104 ft) on one side.
+    fn trimmed_washer_front(left: f64, disc_style: i64) -> crate::native_parameters::ObjectGraph {
+        let porthole = disc_edges([2., 1.5], 1.);
+        planar_regions_graph(
+            &PlanarFace {
+                loops: vec![polygon_edges(&rect(left, 0., 4., 3.))],
+                style: 7,
+            },
+            &[
+                PlanarFace {
+                    loops: vec![polygon_edges(&rect(0., 0., 4., 3.)), porthole.clone()],
+                    style: 7,
+                },
+                PlanarFace {
+                    loops: vec![porthole],
+                    style: disc_style,
+                },
+            ],
+        )
+    }
+
+    // Regions that cover their face and reach past it draw the face whole, with its
+    // style, even where a region has its own: drawn alone it would leave the face.
+    #[test]
+    fn face_regions_wider_than_their_face_draw_the_face() {
+        for disc_style in [7, 9] {
+            let meshes = decode(&trimmed_washer_front(0.104, disc_style));
+            assert!(meshes.diagnostics.is_empty(), "{:?}", meshes.diagnostics);
+            let [mesh] = meshes.primitives.as_slice() else {
+                panic!("one primitive expected: {}", meshes.primitives.len());
+            };
+            assert_eq!(mesh.render_style_id, 7);
+            assert!((primitive_area(mesh) - (4. - 0.104) * 3.).abs() < 1e-9);
+        }
+        let mesh = super::face(&trimmed_washer_front(0.104, 9), 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(mesh.vertices.len(), 4);
+    }
+
+    // Regions that cover only part of their face stay refused, inside it or past it.
+    #[test]
+    fn face_regions_past_their_face_with_a_gap_still_refused() {
+        // The face wider than the regions on one side, narrower on the other.
+        let porthole = disc_edges([2., 1.5], 1.);
+        let graph = planar_regions_graph(
+            &PlanarFace {
+                loops: vec![polygon_edges(&rect(0.1, 0., 4.1, 3.))],
+                style: 7,
+            },
+            &[
+                PlanarFace {
+                    loops: vec![polygon_edges(&rect(0., 0., 4., 3.)), porthole.clone()],
+                    style: 7,
+                },
+                PlanarFace {
+                    loops: vec![porthole],
+                    style: 7,
+                },
+            ],
+        );
+        let meshes = decode(&graph);
+        assert!(meshes.primitives.is_empty());
+        assert!(
+            meshes
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("face regions need subdivision")),
+            "{:?}",
+            meshes.diagnostics
+        );
+        // Two regions overlapping outside the face, each covering it.
+        let graph = planar_regions_graph(
+            &PlanarFace {
+                loops: vec![polygon_edges(&rect(1., 0., 2., 1.))],
+                style: 7,
+            },
+            &[
+                PlanarFace {
+                    loops: vec![polygon_edges(&rect(0., 0., 1.5, 1.))],
+                    style: 7,
+                },
+                PlanarFace {
+                    loops: vec![polygon_edges(&rect(1.5, 0., 3., 1.))],
+                    style: 7,
+                },
+                PlanarFace {
+                    loops: vec![polygon_edges(&rect(2., 0., 3., 1.))],
+                    style: 7,
+                },
+            ],
+        );
+        assert!(super::face(&graph, 1).is_err());
     }
 }
