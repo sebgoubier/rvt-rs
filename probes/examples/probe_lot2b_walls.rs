@@ -15,7 +15,7 @@ use rvt::ifc::element_meshes::{ElementBody, GeometrySource, for_each_element_mes
 use rvt::ifc::entities::{IfcEntity, PropertyValue};
 use rvt::ifc::{ExportOptions, run_export_with_limits_and_control};
 use rvt::research::native_document::Options;
-use rvt::research::native_saved_scene::extract_at_detail;
+use rvt::research::native_saved_scene::extract_for_viewer;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -241,7 +241,7 @@ fn main() -> Result<()> {
         .copied()
         .chain(traces.iter().copied())
         .collect();
-    let scene = extract_at_detail(
+    let elements = extract_for_viewer(
         &mut rf,
         &Options {
             selected_ids: ids,
@@ -264,7 +264,7 @@ fn main() -> Result<()> {
         uncut: usize,
     }
     let mut saved: BTreeMap<u64, Saved> = BTreeMap::new();
-    for el in &scene.elements {
+    for el in &elements {
         if traces.contains(&el.id) {
             let mut obj = String::new();
             let mut base = 1usize;
