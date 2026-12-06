@@ -1128,10 +1128,31 @@ fn refined_plane_edge(
             .sum::<f64>();
         (p, residual)
     };
+    // The revolution trim planner of #2085 (a research switch) coordinates the curved face's
+    // end with the plane's and keeps the strict 1e-7 ft its tests hold; every other edge is
+    // held to `SHARED_EDGE_TOLERANCE_FT`.
+    let coordinated = kind == "SurfRev" && shared_plane_anchor_enabled();
+    let tolerance = if coordinated {
+        1e-7
+    } else {
+        SHARED_EDGE_TOLERANCE_FT
+    };
+    let on_plane = |uv: [f64; 2]| -> [f64; 3] {
+        std::array::from_fn(|k| origin[k] + uv[0] * x[k] + uv[1] * y[k])
+    };
+    // Whether the curved face's sample, projected on the plane at `p`, is the plane's own
+    // sample `expected`.
+    let agrees = |p: [f64; 2], expected: [f64; 2]| -> bool {
+        if coordinated {
+            close(p, expected)
+        } else {
+            crate::vector_math::distance(on_plane(p), on_plane(expected)) <= tolerance
+        }
+    };
     let project = |uv: [f64; 2]| -> Result<[f64; 2]> {
         let (p, residual) = project_model(evaluate(uv)?);
         ensure!(
-            residual <= 1e-14,
+            residual <= tolerance * tolerance,
             "shared curved edge leaves adjacent plane"
         );
         Ok(p)
@@ -1140,24 +1161,24 @@ fn refined_plane_edge(
         samples.len() == original.len(),
         "shared edge sample count mismatch"
     );
-    // #2085: an end sample of the curved face's
-    // that leaves the plane, within `PLANE_ANCHOR_LIMIT` of the plane's own saved sample there,
-    // is taken as that saved sample, which Revit's export holds at a contributor's chairs. The
-    // samples between must still lie on the plane.
+    // #2085: an end sample of the curved face's that leaves the plane, or lies apart from the
+    // plane's own saved sample there, within `SHARED_EDGE_TOLERANCE_FT` of that saved sample,
+    // is taken as it, so that the ring joins the plane's next edge there; Revit's export holds
+    // the saved sample at a contributor's chairs. The samples between are held to the same
+    // tolerance, projected on the plane.
     let last = samples.len() - 1;
     let anchor = |i: usize| -> Result<Option<[f64; 2]>> {
         // Only the revolution trim planner supplies a coordinated endpoint.
-        if kind == "SurfRev" && shared_plane_anchor_enabled() {
+        if coordinated {
             return Ok((shared_endpoint == Some(i)).then_some(original[i]));
         }
-        if project(samples[i]).is_ok() {
+        let q = evaluate(samples[i])?;
+        let (p, residual) = project_model(q);
+        if residual <= 1e-14 && close(p, original[i]) {
             return Ok(None);
         }
-        let q = evaluate(samples[i])?;
-        let own: [f64; 3] =
-            std::array::from_fn(|k| origin[k] + original[i][0] * x[k] + original[i][1] * y[k]);
-        let apart = (0..3).map(|k| (q[k] - own[k]).powi(2)).sum::<f64>().sqrt();
-        Ok((apart <= PLANE_ANCHOR_LIMIT).then_some(original[i]))
+        let apart = crate::vector_math::distance(q, on_plane(original[i]));
+        Ok((apart <= SHARED_EDGE_TOLERANCE_FT).then_some(original[i]))
     };
     let anchors = [anchor(0)?, anchor(last)?];
     // The edge's ends, by the curved face's samples: the point an anchor names, else the
@@ -1173,7 +1194,7 @@ fn refined_plane_edge(
             continue;
         }
         ensure!(
-            close(project(*uv)?, *expected),
+            agrees(project(*uv)?, *expected),
             "shared edge surface samples disagree"
         );
     }
@@ -1297,9 +1318,19 @@ fn refined_plane_edge(
 }
 
 /// How far, in feet, a curved face's end sample may lie from the plane's saved sample that
-/// the anchor takes: just over the 3.88e-4 ft a contributor's chairs part by at their four
-/// plane edges (#2085), fitted to one family on one save.
+/// the revolution trim planner's anchor takes ([`saved_plane_anchor`]): just over the
+/// 3.88e-4 ft a contributor's chairs part by at their four plane edges (#2085), fitted to
+/// one family on one save. Below [`SHARED_EDGE_TOLERANCE_FT`], which bounds it.
 const PLANE_ANCHOR_LIMIT: f64 = 3.9e-4;
+/// How far apart, in feet, a plane and the curved face beside it may see their shared edge
+/// ([`refined_plane_edge`]): each point of the edge on the curved surface (its samples and
+/// the grid's points between them) at most this far off the plane, and each sample, so
+/// projected, at most this far from the plane's own saved sample; an end within it takes the
+/// plane's sample. 5e-4 ft (0.15 mm): Snowdon Towers (2026) parts its road markings, a hand
+/// sink, a slab edge and wall sweeps from their planes by 1e-5 to 3e-4 ft. Beyond it the
+/// edge is refused, as a real disagreement. Before, 1e-7 ft held both tests, and 3.9e-4 ft
+/// ([`PLANE_ANCHOR_LIMIT`]) the ends off the plane.
+const SHARED_EDGE_TOLERANCE_FT: f64 = 5e-4;
 fn inside(p: [f64; 2], r: &[[f64; 2]]) -> bool {
     let mut hit = false;
     for i in 0..r.len() {
@@ -6027,5 +6058,152 @@ mod tests {
         let mesh = super::face(&graph_of(value), 1).unwrap().unwrap();
         assert_eq!(mesh.render_style_id, 7);
         assert_eq!(mesh.vertices.len(), 4);
+    }
+
+    // A generated graph of one `Geometry` holding a quarter disc on a plane and the
+    // quarter cylinder (radius 1, axis z, 0 <= z <= 1) that stands on its arc: the arc
+    // is one edge of both faces, 8 spans. The plane is at z = `height` and the arc's
+    // samples as the plane saves them are moved by `shift` along x, its straight sides
+    // with them: the curved face's samples, at z = 0, leave the plane by `height` and
+    // the plane's own samples by `shift` along the edge.
+    fn plane_on_cylinder(height: f64, shift: f64) -> crate::native_parameters::ObjectGraph {
+        use serde_json::{Value, json};
+        let reference = |index: Option<usize>| json!({"pointer_token": index.map_or(0, |i| i + 1), "offset": 0});
+        let to = |index: usize| reference(Some(index));
+        let none = reference(None);
+        let pair = |a: [f64; 2], b: [f64; 2]| json!({"uv": [a, b]});
+        let same = |a: [f64; 2]| pair(a, a);
+        let single = |owner: usize, successor: usize, points: &[[f64; 2]]| {
+            let interior: Vec<Value> = points[1..points.len() - 1]
+                .iter()
+                .map(|&p| same(p))
+                .collect();
+            json!({
+                "m_pFace": [to(owner), none.clone()],
+                "m_next": [to(successor), none.clone()],
+                "m_firstAndLastEdgePnts": [same(points[0]), same(points[points.len() - 1])],
+                "m_interiorEdgePnts": interior,
+            })
+        };
+        let arc: Vec<([f64; 2], [f64; 2])> = (0..=8)
+            .map(|k| {
+                let u = FRAC_PI_2 * k as f64 / 8.;
+                ([u.cos() + shift, u.sin()], [u, 0.])
+            })
+            .collect();
+        let interior: Vec<Value> = arc[1..8].iter().map(|&(a, b)| pair(a, b)).collect();
+        let records: Vec<(&str, Value)> = vec![
+            ("Geometry", json!({"m_pFaces": [to(1), to(7)]})),
+            (
+                "Face",
+                json!({
+                    "m_pFirstLoop": to(3), "m_pSurf": to(2), "m_faceRegions": [],
+                    "m_faceFlags_v9": 0, "m_renderStyleId": 7,
+                }),
+            ),
+            (
+                "Plane",
+                json!({
+                    "m_origin": [0., 0., height], "m_xVec": [1., 0., 0.], "m_yVec": [0., 1., 0.],
+                    "m_orientFlag": true,
+                }),
+            ),
+            (
+                "EdgeLoop",
+                json!({"m_pFace": to(1), "m_next": to(4), "m_nextLoop": none.clone(), "m_open": false}),
+            ),
+            (
+                "Edge",
+                json!({
+                    "m_pFace": [to(1), to(7)],
+                    "m_next": [to(5), to(10)],
+                    "m_firstAndLastEdgePnts": [pair(arc[0].0, arc[0].1), pair(arc[8].0, arc[8].1)],
+                    "m_interiorEdgePnts": interior,
+                }),
+            ),
+            ("Edge", single(1, 6, &[[shift, 1.], [shift, 0.]])),
+            ("Edge", single(1, 3, &[[shift, 0.], [1. + shift, 0.]])),
+            (
+                "Face",
+                json!({
+                    "m_pFirstLoop": to(9), "m_pSurf": to(8), "m_faceRegions": [],
+                    "m_faceFlags_v9": 0, "m_renderStyleId": 7,
+                }),
+            ),
+            (
+                "CylSurf",
+                json!({
+                    "m_center": [0., 0., 0.], "m_radius": 1.,
+                    "m_xVec": [1., 0., 0.], "m_yVec": [0., 1., 0.], "m_zVec": [0., 0., 1.],
+                    "m_orientFlag": true,
+                    "m_Envelope": {"m_corners": [[0., 0.], [FRAC_PI_2, 1.]]},
+                }),
+            ),
+            (
+                "EdgeLoop",
+                json!({"m_pFace": to(7), "m_next": to(4), "m_nextLoop": none.clone(), "m_open": false}),
+            ),
+            ("Edge", single(7, 11, &[[FRAC_PI_2, 0.], [FRAC_PI_2, 1.]])),
+            ("Edge", single(7, 12, &[[FRAC_PI_2, 1.], [0., 1.]])),
+            ("Edge", single(7, 9, &[[0., 1.], [0., 0.]])),
+        ];
+        let objects: Vec<Value> = records
+            .into_iter()
+            .enumerate()
+            .map(|(index, (class, fields))| {
+                json!({
+                    "class_tag": 0, "class_name": class, "token": index + 1,
+                    "start": 0, "fields_end": 0, "fields": fields,
+                })
+            })
+            .collect();
+        graph_of(json!({"consumed_bytes": 0, "objects": objects, "edges": []}))
+    }
+
+    fn refusals(graph: &crate::native_parameters::ObjectGraph, message: &str) -> bool {
+        let meshes = decode(graph);
+        meshes.primitives.is_empty() && meshes.diagnostics.iter().any(|d| d.contains(message))
+    }
+
+    fn meshes_both_faces(graph: &crate::native_parameters::ObjectGraph) {
+        let meshes = decode(graph);
+        assert!(meshes.diagnostics.is_empty(), "{:?}", meshes.diagnostics);
+        assert_eq!(meshes.primitives.len(), 2);
+        assert!(meshes.primitives.iter().all(|p| !p.triangles.is_empty()));
+    }
+
+    // The fixture itself meshes where the two faces agree.
+    #[test]
+    fn shared_curved_edge_that_agrees_meshes() {
+        meshes_both_faces(&plane_on_cylinder(0., 0.));
+    }
+
+    // 3e-4 ft (0.09 mm) between the plane and the cylinder's edge, as a road marking
+    // of Snowdon Towers Architectural measures: within `SHARED_EDGE_TOLERANCE_FT`.
+    #[test]
+    fn shared_curved_edge_within_tolerance_meshes() {
+        meshes_both_faces(&plane_on_cylinder(3e-4, 0.));
+    }
+
+    #[test]
+    fn shared_curved_edge_beyond_tolerance_refused() {
+        assert!(refusals(
+            &plane_on_cylinder(2e-3, 0.),
+            "shared curved edge leaves adjacent plane"
+        ));
+    }
+
+    // The two faces' samples on one plane, 3e-4 ft apart along the edge.
+    #[test]
+    fn shared_edge_samples_within_tolerance_mesh() {
+        meshes_both_faces(&plane_on_cylinder(0., 3e-4));
+    }
+
+    #[test]
+    fn shared_edge_samples_beyond_tolerance_refused() {
+        assert!(refusals(
+            &plane_on_cylinder(0., 2e-3),
+            "shared edge surface samples disagree"
+        ));
     }
 }
