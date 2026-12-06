@@ -115,6 +115,12 @@ pub(crate) fn with_viewer_route<T>(on: bool, mesh: impl FnOnce() -> T) -> T {
     mesh()
 }
 
+/// Whether the faces meshed on this thread are on the viewer's route
+/// ([`with_viewer_route`]).
+pub(crate) fn on_viewer_route() -> bool {
+    VIEWER_ROUTE.get()
+}
+
 fn ruled_surface_component(
     g: &ObjectGraph,
     start_face: usize,
@@ -595,6 +601,7 @@ fn trim_is_rectangle(
     min: [f64; 2],
     max: [f64; 2],
     try_joined_polygon: bool,
+    tolerance: [f64; 2],
 ) -> Result<TrimOutline> {
     use crate::native_parametric_surface::Curve;
     let mut sides: [Vec<[f64; 2]>; 4] = std::array::from_fn(|_| Vec::new());
@@ -605,13 +612,14 @@ fn trim_is_rectangle(
             if (a[0] - b[0]).abs() < 1e-12 && (a[1] - b[1]).abs() < 1e-12 {
                 continue;
             }
-            let (side, axis) = if (a[1] - min[1]).abs() < 1e-7 && (b[1] - min[1]).abs() < 1e-7 {
+            let [tu, tv] = tolerance;
+            let (side, axis) = if (a[1] - min[1]).abs() < tv && (b[1] - min[1]).abs() < tv {
                 (0, 0)
-            } else if (a[0] - max[0]).abs() < 1e-7 && (b[0] - max[0]).abs() < 1e-7 {
+            } else if (a[0] - max[0]).abs() < tu && (b[0] - max[0]).abs() < tu {
                 (1, 1)
-            } else if (a[1] - max[1]).abs() < 1e-7 && (b[1] - max[1]).abs() < 1e-7 {
+            } else if (a[1] - max[1]).abs() < tv && (b[1] - max[1]).abs() < tv {
                 (2, 0)
-            } else if (a[0] - min[0]).abs() < 1e-7 && (b[0] - min[0]).abs() < 1e-7 {
+            } else if (a[0] - min[0]).abs() < tu && (b[0] - min[0]).abs() < tu {
                 (3, 1)
             } else {
                 return Ok(TrimOutline::General);
@@ -655,7 +663,7 @@ fn trim_is_rectangle(
         };
         let mut end = min[axis];
         for p in intervals {
-            if (p[0] - end).abs() >= 1e-7 {
+            if (p[0] - end).abs() >= tolerance[axis] {
                 ensure!(
                     within_gap(end, p[0])?,
                     "overlapping or incomplete trim perimeter"
@@ -664,7 +672,7 @@ fn trim_is_rectangle(
             }
             end = p[1];
         }
-        if (end - max[axis]).abs() >= 1e-7 {
+        if (end - max[axis]).abs() >= tolerance[axis] {
             ensure!(within_gap(end, max[axis])?, "incomplete trim perimeter");
             use_polygon = true;
         }
@@ -1324,7 +1332,19 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
             && bounds[0] <= 1e-6
             && (research_trim
                 || switch_enabled(|| std::env::var_os("RVT_2085_HERMITE_PERIMETER").is_some()));
-        trim_is_rectangle(&surface, &loops[0], min, max, try_joined_polygon)?
+        // Lot 2b: on the viewer's route a Hermite patch's one loop is its
+        // rectangle where its sides lie within 1e-3 of each parameter's range
+        // of it: the saved samples of a trellis member's edges wander from
+        // -4e-5 to 4e-5 about u = 0 on a range of 0.63, and the general trim reader then
+        // refused the face (crossing segments, an open loop, a degenerate
+        // triangle), with the whole member drawn as a box.
+        let tolerance = if on_viewer_route() && matches!(&surface, ParametricSurface::HermiteSurf { .. })
+        {
+            std::array::from_fn(|k| (1e-3 * (max[k] - min[k])).max(1e-7))
+        } else {
+            [1e-7; 2]
+        };
+        trim_is_rectangle(&surface, &loops[0], min, max, try_joined_polygon, tolerance)?
     } else {
         TrimOutline::General
     };
@@ -1584,6 +1604,22 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
         )
         .chain(hermite_u.iter().copied())
         .collect();
+    // Lot 2b: on the viewer's route a rectangular Hermite patch takes no `u`
+    // knot from the samples of its edges along `u = min` and `u = max`: each
+    // ran a column of cells the whole height of a trellis member's face for
+    // samples 4e-5 off its side, some 150,000 triangles a member.
+    let trim_u = if rectangular
+        && on_viewer_route()
+        && matches!(&surface, ParametricSurface::HermiteSurf { .. })
+    {
+        let side = (1e-3 * (max[0] - min[0])).max(1e-7);
+        trim_u
+            .into_iter()
+            .filter(|u| (u - min[0]).abs() >= side && (u - max[0]).abs() >= side)
+            .collect()
+    } else {
+        trim_u
+    };
     let trim_v: Vec<f64> = if rectangular {
         trim.iter().map(|p| p[1]).collect::<Vec<_>>()
     } else {
@@ -1863,6 +1899,10 @@ pub fn tessellate_uv(
                     ) {
                         Some(true) => triangles.push(if winding { [x, y, z] } else { [x, z, y] }),
                         Some(false) => {}
+                        // Lot 2b: on the viewer's route a triangle of three points in a
+                        // line draws nothing and is left out alone, not the whole face
+                        // (a twisted trellis member's grid).
+                        None if on_viewer_route() => {}
                         None => anyhow::bail!("noncollapsed degenerate parametric triangle"),
                     }
                     Ok(())

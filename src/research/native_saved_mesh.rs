@@ -1894,7 +1894,7 @@ fn joined_ring_keeping(
         if let Ok(length) = length() {
             if segments
                 .iter()
-                .all(|s| length(s[0], s[s.len() - 1]) >= RING_TOUCHING)
+                .all(|s| length(s[0], s[s.len() - 1]) >= ring_touching())
             {
                 output = joined_within(&segments, Some(&*length), keeps);
             }
@@ -1915,6 +1915,20 @@ fn joined_ring_keeping(
 /// refused: from 1e-4 ft up a piece of edge looks missing, and those between 1e-5 and
 /// 1e-4 ft are not read.
 const RING_TOUCHING: f64 = 1e-5;
+/// The touching join's widest gap on the viewer's route, in feet (0.15 mm, under
+/// a pixel at any distance a viewer draws a building from): a wall's face whose
+/// loop of 77 edges has one gap of 1.17e-5 ft between two edges is drawn, not
+/// refused with the whole wall then drawn as a box (Scenoptic lot 2b, a façade
+/// of 40 windows).
+const VIEWER_RING_TOUCHING: f64 = 5e-4;
+/// [`RING_TOUCHING`], or [`VIEWER_RING_TOUCHING`] on the viewer's route.
+fn ring_touching() -> f64 {
+    if crate::native_parametric_mesh::on_viewer_route() {
+        VIEWER_RING_TOUCHING
+    } else {
+        RING_TOUCHING
+    }
+}
 /// How a gap's step along the surface is measured, where the ring joins touching ends.
 type Loose<'a> = Option<&'a dyn Fn([f64; 2], [f64; 2]) -> f64>;
 /// The ring `segments` make, each edge joined at its end within 1e-7 of the ring's last
@@ -1945,8 +1959,9 @@ fn joined_within(
                 let (near, far) = (head_step.min(tail_step), head_step.max(tail_step));
                 // With no coordinated join this is the touching join's own test, unchanged.
                 let keep = keeps.get(&k).copied();
-                let joins = if near < RING_TOUCHING {
-                    far >= RING_TOUCHING
+                let touching = ring_touching();
+                let joins = if near < touching {
+                    far >= touching
                 } else {
                     keep.is_some() && near < COORDINATED_LIMIT && far >= COORDINATED_LIMIT
                 };
@@ -1955,7 +1970,7 @@ fn joined_within(
                     break;
                 }
                 // Keeping Q drops the ring's own last point instead of the next edge's end.
-                let skip = if near >= RING_TOUCHING && keep == Some(Keep::Next) {
+                let skip = if near >= touching && keep == Some(Keep::Next) {
                     out.pop();
                     0
                 } else {
@@ -1979,7 +1994,7 @@ fn joined_within(
             out.pop();
             return Some(out);
         }
-        if loose.is_some_and(|length| length(last, first) < RING_TOUCHING) {
+        if loose.is_some_and(|length| length(last, first) < ring_touching()) {
             out.pop();
             return Some(out);
         }
@@ -4104,6 +4119,16 @@ pub(crate) fn graphics_impl<'a>(
                     // element stays partial, as before, wherever a diagnostic does.
                     let parts = match face_parts_indexed(g, index, fi, hermite, true) {
                         Ok(parts) => parts,
+                        // On the viewer's route a face whose one ring encloses no
+                        // area draws nothing: it is passed over, not counted as a
+                        // failure that leaves its element partial (lot 2b: a sliver
+                        // of two edges on a façade).
+                        Err(e)
+                            if crate::native_parametric_mesh::on_viewer_route()
+                                && e.to_string() == "degenerate boundary" =>
+                        {
+                            continue;
+                        }
                         Err(e) => {
                             out.failed_faces += 1;
                             out.diagnostics
@@ -4358,7 +4383,7 @@ fn transform(p: &mut Primitive, m: [[f64; 4]; 4]) -> Result<()> {
 mod tests {
     use super::{
         COORDINATED_LIMIT, EDGE_SAGITTA, EdgeLimits, Keep, PLANAR_FACE_POINT_BUDGET,
-        PLANAR_WORK_BUDGET, RING_TOUCHING, StepLength, area, band_mesh, cross, distance_to_chord,
+        PLANAR_WORK_BUDGET, RING_TOUCHING, StepLength, VIEWER_RING_TOUCHING, area, band_mesh, cross, distance_to_chord,
         isoparametric_axis, joined_ring, joined_ring_keeping, normals_follow_winding,
         planar_points_with, refine_crossing_edge, refine_crossing_edge_within, regions_tile,
         regions_tile_within, retain_boundary_points_within, ring_points_with, split_pinched_rings,
@@ -5271,6 +5296,22 @@ mod tests {
     fn a_gap_just_over_the_bound_stays_refused() {
         let error = joined_ring(square_with_gap(RING_TOUCHING * 1.001), plane_steps).unwrap_err();
         assert_eq!(error.to_string(), "disconnected UV boundary");
+    }
+
+    #[test]
+    fn the_viewer_route_joins_a_gap_under_its_own_bound() {
+        // Lot 2b: a façade's 77-edge loop had one gap of 1.17e-5 ft.
+        let gap = RING_TOUCHING * 3.;
+        assert!(joined_ring(square_with_gap(gap), plane_steps).is_err());
+        let ring = crate::native_parametric_mesh::with_viewer_route(true, || {
+            joined_ring(square_with_gap(gap), plane_steps)
+        })
+        .unwrap();
+        assert_eq!(ring.len(), 4, "the touching pair is one point: {ring:?}");
+        let wide = crate::native_parametric_mesh::with_viewer_route(true, || {
+            joined_ring(square_with_gap(VIEWER_RING_TOUCHING * 1.001), plane_steps)
+        });
+        assert!(wide.is_err());
     }
 
     #[test]
