@@ -6,7 +6,7 @@ use super::*;
 pub fn beam_i_section_from_fields(
     fields: &[(String, InstanceField)],
 ) -> Option<crate::partition_type_parameters::ISection> {
-    let [width, depth, web, flange] = BEAM_I_SECTION_FIELDS.map(|wanted| {
+    let [width, depth, web, flange, fillet] = BEAM_I_SECTION_FIELDS.map(|wanted| {
         fields.iter().find_map(|(name, value)| match value {
             InstanceField::Float { value, .. } if name == wanted => Some(*value),
             _ => None,
@@ -17,6 +17,7 @@ pub fn beam_i_section_from_fields(
         depth_feet: depth?,
         web_feet: web?,
         flange_feet: flange?,
+        fillet_feet: fillet?,
     })
 }
 
@@ -248,6 +249,7 @@ pub(super) fn attach_beam_sections(
             section.depth_feet,
             section.web_feet,
             section.flange_feet,
+            section.fillet_feet,
         ];
         for (name, value) in BEAM_I_SECTION_FIELDS.iter().zip(values) {
             element
@@ -255,11 +257,15 @@ pub(super) fn attach_beam_sections(
                 .push(((*name).into(), InstanceField::Float { value, size: 8 }));
         }
         if let (true, Some(id), Some(type_id)) = (recording, element.id, type_of(element)) {
+            use crate::partition_type_parameters::{
+                I_SECTION_PARAMETERS, SECTION_WEB_FILLET_PARAMETER,
+            };
+            let fillet = (section.fillet_feet > 0.0).then_some(SECTION_WEB_FILLET_PARAMETER);
             crate::partition_type_parameters::note_parameter_source(
                 rf,
                 "type_i_section",
                 (id, type_id),
-                crate::partition_type_parameters::I_SECTION_PARAMETERS,
+                I_SECTION_PARAMETERS.into_iter().chain(fillet),
                 &places,
             );
         }
@@ -422,7 +428,8 @@ pub(super) fn attach_beam_axes(
 /// [`STRUCT_USAGE_FIELD`] (#1841), the `m_structUsage` of its record's root: a
 /// usage whose copies disagree, or whose record is not read, is not given. A
 /// horizontal bracing on [`BRACE_TYPE_REVIT_VERSIONS`] also carries
-/// [`BRACE_TYPE_FIELD`].
+/// [`BRACE_TYPE_FIELD`], and a framing element with a usage on
+/// [`USAGE_CLASS_REVIT_VERSIONS`] carries [`USAGE_CLASS_RELEASE_FIELD`].
 pub(super) fn attach_beam_rotations(
     rf: &mut RevitFile,
     revit_version: u32,
@@ -494,6 +501,11 @@ pub(super) fn attach_beam_rotations(
                 element
                     .fields
                     .push((BRACE_TYPE_FIELD.into(), InstanceField::Bool(true)));
+            }
+            if USAGE_CLASS_REVIT_VERSIONS.contains(&revit_version) {
+                element
+                    .fields
+                    .push((USAGE_CLASS_RELEASE_FIELD.into(), InstanceField::Bool(true)));
             }
         }
         if beam_column_cut(element) {

@@ -43,12 +43,7 @@ fn main() -> Result<()> {
     let by_name: BTreeMap<&str, (Option<u32>, Option<f64>)> = model
         .materials
         .iter()
-        .map(|m| {
-            (
-                m.name.as_str(),
-                (m.color_packed, m.transparency.map(f64::from)),
-            )
-        })
+        .map(|m| (m.name.as_str(), (m.color_packed, m.transparency)))
         .collect();
     println!(
         "{}",

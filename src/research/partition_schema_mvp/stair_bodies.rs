@@ -822,13 +822,27 @@ pub(super) fn attach_stair_run_shapes(
         .filter(|element| element.class == "StairsRun")
         .filter_map(|element| element.id.map(u64::from))
         .collect();
-    let Ok(shapes) = crate::native_stairs::native_run_shapes(rf, &runs) else {
+    let Ok(reads) = crate::native_stairs::native_run_reads(rf, &runs) else {
         return;
     };
+    let (shapes, sketched) = (&reads.shapes, &reads.sketched);
     for element in products
         .iter_mut()
         .filter(|element| element.class == "StairsRun")
     {
+        if element
+            .id
+            .is_some_and(|id| sketched.contains(&u64::from(id)))
+        {
+            element.fields.push((
+                STAIR_RUN_SKETCHED_FIELD.into(),
+                InstanceField::Integer {
+                    value: 1,
+                    signed: false,
+                    size: 1,
+                },
+            ));
+        }
         if let Some(shape) = element.id.and_then(|id| shapes.get(&u64::from(id))) {
             element.fields.push((
                 STAIR_RUN_SHAPE_FIELD.into(),
@@ -873,6 +887,34 @@ pub(super) fn attach_stair_run_shapes(
             continue;
         };
         runs.sort_by_key(|(id, _)| *id);
+        // #2110: revit-ifc counts a sketched run as a flight only where its
+        // path is one segment, so a stair all of whose runs are sketched on
+        // paths of several segments has no flight and is `NOTDEFINED`, whatever
+        // its landings (`StairsExporter.GetValidatedStairType`, CLEANROOM.md
+        // source 5). It counts every run `Stairs.GetStairsRuns` lists, so the
+        // runs whose records name the stair must be this stair's run parts.
+        let without_flights = element
+            .id
+            .and_then(|id| reads.runs_of_stair.get(&u64::from(id)))
+            .is_some_and(|native| {
+                native
+                    .keys()
+                    .copied()
+                    .eq(runs.iter().map(|(id, _)| u64::from(*id)))
+                    && native
+                        .values()
+                        .all(|segments| segments.is_some_and(|n| n >= 2))
+            });
+        if without_flights {
+            element.fields.push((
+                STAIR_WITHOUT_FLIGHTS_FIELD.into(),
+                InstanceField::Integer {
+                    value: 1,
+                    signed: false,
+                    size: 1,
+                },
+            ));
+        }
         let Some(shapes) = runs
             .iter()
             .map(|(_, shape)| *shape)
@@ -894,7 +936,8 @@ pub(super) fn attach_stair_run_shapes(
 /// the one `OST_StairsLandings` type definition its element record's
 /// reference list names (RE-28), its stairs' landing type on all 22 of the
 /// BIM4LCA office's. Revit's underside also follows the soffit of a flight
-/// where it meets the landing, which is not drawn. A landing whose type is
+/// where it meets the landing, which the export draws from the flights
+/// (`ifc::export_content::landing_soffit`). A landing whose type is
 /// not monolithic, whose lines do not make an outline in its record box, or
 /// whose slab leaves its record box keeps its box.
 pub(super) fn attach_landing_slabs(

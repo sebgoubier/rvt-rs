@@ -34,9 +34,9 @@ impl Bx {
             self.hi = p;
             self.seen = true;
         }
-        for a in 0..3 {
-            self.lo[a] = self.lo[a].min(p[a]);
-            self.hi[a] = self.hi[a].max(p[a]);
+        for (a, value) in p.into_iter().enumerate() {
+            self.lo[a] = self.lo[a].min(value);
+            self.hi[a] = self.hi[a].max(value);
         }
     }
     fn js(&self) -> serde_json::Value {
@@ -116,7 +116,8 @@ fn main() -> Result<()> {
     for (index, guid) in &model.global_ids.elements {
         if guids.contains(guid) {
             if let Some(IfcEntity::BuildingElement {
-                type_guid: Some(tag), ..
+                type_guid: Some(tag),
+                ..
             }) = model.entities.get(*index)
             {
                 eprintln!("guid {guid} -> entity {index} tag {tag}");
@@ -250,6 +251,7 @@ fn main() -> Result<()> {
             ..Options::default()
         },
         3,
+        false,
     )?;
 
     struct Saved {

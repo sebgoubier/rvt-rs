@@ -39,9 +39,11 @@ use crate::walker::{DecodedElement, ElementProvenance, InstanceField, WalkerLimi
 use crate::{Result, RevitFile};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod assemblies;
 mod curtain;
 mod fields;
 mod framing;
+mod instance_rooms;
 mod layers;
 mod levels;
 mod materials;
@@ -50,6 +52,7 @@ mod mullion_ends;
 mod openings;
 mod parameters;
 mod placement_origins;
+mod rebar;
 mod records;
 mod records_2023;
 mod roofs;
@@ -61,9 +64,11 @@ mod types;
 mod wall_joins;
 mod walls;
 
+use assemblies::*;
 pub use curtain::*;
 pub use fields::*;
 pub use framing::*;
+use instance_rooms::*;
 pub use layers::*;
 pub use levels::*;
 pub use materials::*;
@@ -72,6 +77,7 @@ pub use mullion_ends::*;
 pub use openings::*;
 use parameters::*;
 pub use placement_origins::*;
+use rebar::*;
 pub use records::*;
 use records_2023::*;
 pub use roofs::*;
@@ -183,7 +189,11 @@ pub fn recover_partition_schema_mvp(
     // identity, category, box and the readers called here; nothing else 2024
     // decodes on top of records is read. ---
     if crate::partition_element_records_2023::is_32bit_release(revit_version) {
-        let references = recover_2023_records(rf, revit_version, &mut out, &mut wall_reads);
+        let OldRecords {
+            references,
+            listed_framing,
+        } = recover_2023_records(rf, revit_version, &mut out, &mut wall_reads);
+        without_spaces_bounded_by_links(rf, &mut out.rooms);
         attach_room_outlines(rf, revit_version, &mut out.rooms);
         // --- Pipes' types and centrelines, from their own native record
         // (RE-370) ---
@@ -220,10 +230,20 @@ pub fn recover_partition_schema_mvp(
             &mut out.rooms,
             &mut out.products,
         ];
-        resolve_framing_top_levels(&level_elevations, &mut record_backed);
+        resolve_framing_top_levels(&level_elevations, &listed_framing, &mut record_backed);
         resolve_base_constraint_levels(revit_version, &level_elevations, &mut record_backed);
         resolve_base_at_level(&level_elevations, &mut record_backed);
-        resolve_remaining_levels(&level_elevations, &mut record_backed);
+        let storeys = storeys_of(&levels);
+        resolve_ramp_levels(&storeys, &mut record_backed);
+        // --- An element's Level from what its record names, a railing's from its stair or
+        // ramp, as from 2024 on (RE-60, #2395) ---
+        resolve_hosted_levels(rf, &level_elevations, &mut record_backed);
+        resolve_remaining_levels(&storeys, &mut record_backed);
+        // --- Stairs' runs, landings, supports and railings under them, by each part's own
+        // native record (RE-534), and by the stair its element record lists where that one
+        // isn't read (#2395) ---
+        attach_stair_members(rf, &mut out.products);
+        attach_aggregate_wholes(rf, &mut out.products);
         // --- Curtain walls, their parts and those parts' axes (RE-46, RE-106,
         // RE-366), then doors and windows in the nearest wall that is not a
         // curtain wall (#439) ---
@@ -254,6 +274,7 @@ pub fn recover_partition_schema_mvp(
             rf,
             revit_version,
             &levels,
+            &listed_framing,
             [
                 &mut out.walls,
                 &mut out.columns,
@@ -313,6 +334,7 @@ pub fn recover_partition_schema_mvp(
                 type_materials.remove(&type_id);
             }
         }
+        hold_type_materials_to_records(rf, revit_version, &mut type_materials);
         for elements in [
             &mut out.columns,
             &mut out.doors,
@@ -374,6 +396,110 @@ pub fn recover_partition_schema_mvp(
                 &mut out.products,
             ],
         );
+        // --- Wall foundations typed in their own native record (#2322), as on
+        // 2024 saves (#2333). The reader keeps its default releases, so this
+        // names 2023's; wall sweeps and ramps stay on 2024 alone (#1945) and
+        // pipes are typed above. ---
+        attach_native_type_names(rf, revit_version, &mut out.products);
+        // --- A wall foundation's material, which its type names (RE-547) ---
+        attach_foundation_materials(rf, &mut out.products);
+        // --- What each solid of a family instance is drawn in, over its type's (RE-550) ---
+        attach_solid_materials(
+            rf,
+            revit_version,
+            [
+                &mut out.walls,
+                &mut out.slabs,
+                &mut out.columns,
+                &mut out.doors,
+                &mut out.windows,
+                &mut out.products,
+            ],
+        );
+        // --- Building pads typed in their own record (RE-534) ---
+        attach_native_type_names(rf, revit_version, &mut out.slabs);
+        // --- Stairs and their parts named and typed (RE-534) ---
+        attach_old_stair_names(rf, &references, &mut out.products);
+        // --- Stair parts' and railings' materials (RE-548) ---
+        attach_stair_and_railing_materials(rf, revit_version, &mut out.products);
+        // --- Beam systems and trusses, with their beams under them (RE-537) ---
+        attach_assemblies(rf, revit_version, &mut out.products);
+        // --- Electrical equipment named by its panel name (RE-535) ---
+        attach_electrical_equipment_names(rf, &mut out.products);
+        // --- A Structural Foundations element's class, from its native
+        // record, where the element record names none (#2281) ---
+        attach_native_foundation_classes(rf, revit_version, &mut out.products, &mut out.slabs);
+        // --- A foundation family instance's IsExternal, the calculation's
+        // last step where no parameter says otherwise, as a 2024 save's
+        // foundation slabs take it (#2336). Not a wall foundation: Revit's
+        // exports write none on a footing. ---
+        attach_calculated_is_external(
+            out.products.iter_mut().chain(out.slabs.iter_mut()).filter(|element| {
+                element.class == "StructuralFoundation"
+                    && element.fields.iter().any(|(name, value)| {
+                        name == NATIVE_RECORD_CLASS_FIELD
+                            && matches!(value, InstanceField::String(class) if class == "FamilyInstance")
+                    })
+                    && !element.fields.iter().any(|(name, _)| name == IS_EXTERNAL_FIELD)
+            }),
+            true,
+        );
+        // --- The duct or pipe each insulation element covers (#2392) ---
+        attach_insulation_hosts(rf, &mut out.products);
+        // --- Reinforcing bars, those whose centre line is read (RE-543) ---
+        attach_bar_sets(rf, &mut out.products);
+        // --- The symbol that draws each family instance, by which Revit's
+        // export splits its type (RE-545) ---
+        attach_original_symbols_before_2024(
+            rf,
+            revit_version,
+            [
+                &mut out.columns,
+                &mut out.doors,
+                &mut out.windows,
+                &mut out.slabs,
+                &mut out.products,
+            ],
+        );
+        // --- The Revit class each record names at +0x4a, as from 2024 on (RE-76, #2430) ---
+        if let Ok(classes) = rf.memoised_schema_classes() {
+            for elements in [
+                &mut out.walls,
+                &mut out.columns,
+                &mut out.doors,
+                &mut out.windows,
+                &mut out.slabs,
+                &mut out.rooms,
+                &mut out.products,
+            ] {
+                attach_revit_classes(&classes, elements);
+            }
+        }
+        without_steel_connections(rf, &mut out.products);
+        // --- The room each family instance is in (RE-551), and what's still on no Level, on
+        // the storey its bottom gives (RE-553) ---
+        let unplaced = unplaced_elements(&[
+            &out.walls,
+            &out.columns,
+            &out.doors,
+            &out.windows,
+            &out.slabs,
+            &out.products,
+        ]);
+        let own = attach_instance_rooms(rf, &out.rooms, &mut out.products, unplaced);
+        place_on_storeys(
+            rf,
+            revit_version,
+            &own,
+            &mut [
+                &mut out.walls,
+                &mut out.columns,
+                &mut out.doors,
+                &mut out.windows,
+                &mut out.slabs,
+                &mut out.products,
+            ],
+        );
         return Ok(out);
     }
 
@@ -394,7 +520,12 @@ pub fn recover_partition_schema_mvp(
         select_instance_records(wall_records.clone())
             .into_values()
             .collect();
-    out.walls = wall_instances_from_records(wall_records, &level_ids);
+    let schema_classes = rf.memoised_schema_classes().ok();
+    out.walls = wall_instances_from_records_with_classes(
+        wall_records,
+        &level_ids,
+        schema_classes.as_deref(),
+    );
     let symbol_frames = rf
         .recording_value_sources()
         .then(|| type_symbol_frames(&column_records));
@@ -439,6 +570,8 @@ pub fn recover_partition_schema_mvp(
     // floor-to-ceiling extent, a number, a name and a host Level, none
     // of which a partition *string* can supply.
     out.rooms = rooms_from_partition_category_records(rf, revit_version, &level_ids)?;
+    // An MEP space that a linked model bounds is left out (RE-528).
+    without_spaces_bounded_by_links(rf, &mut out.rooms);
     // Their outlines from the faces of their stored solids (RE-101).
     attach_room_outlines(rf, revit_version, &mut out.rooms);
     // Their heights from their native records (RE-255).
@@ -495,8 +628,10 @@ pub fn recover_partition_schema_mvp(
     ];
     resolve_base_constraint_levels(revit_version, &level_elevations, &mut record_backed);
     resolve_base_at_level(&level_elevations, &mut record_backed);
+    let storeys = storeys_of(&levels);
+    resolve_ramp_levels(&storeys, &mut record_backed);
     resolve_hosted_levels(rf, &level_elevations, &mut record_backed);
-    resolve_remaining_levels(&level_elevations, &mut record_backed);
+    resolve_remaining_levels(&storeys, &mut record_backed);
     rf.report_recovery_section(10, RECOVERY_SECTIONS);
     // --- Stair parts under their stairs (#323) ---
     attach_aggregate_wholes(rf, &mut out.products);
@@ -564,6 +699,7 @@ pub fn recover_partition_schema_mvp(
             attach_revit_classes(&classes, elements);
         }
     }
+    without_steel_connections(rf, &mut out.products);
 
     rf.report_recovery_section(24, RECOVERY_SECTIONS);
     // --- A turned family instance's plan axis (RE-87) ---
@@ -718,6 +854,10 @@ pub fn recover_partition_schema_mvp(
     rf.report_recovery_section(44, RECOVERY_SECTIONS);
     // --- Pipes, wall sweeps and ramps typed in their own record (RE-240) ---
     attach_native_type_names(rf, revit_version, &mut out.products);
+    // --- Beam systems and trusses, with their beams under them (RE-537) ---
+    attach_assemblies(rf, revit_version, &mut out.products);
+    // --- Toposolids' sub-divisions, which have no type (RE-524) ---
+    name_sub_divisions(&mut out.products);
     rf.report_recovery_section(45, RECOVERY_SECTIONS);
     // --- Curtain mullions drawn as an extrusion of their section (RE-243) ---
     attach_mullion_plain_hosts(rf, &mut out.products);
@@ -785,9 +925,15 @@ pub fn recover_partition_schema_mvp(
     // grid are left out, as Revit leaves them out (#1975) ---
     without_host_panels(rf, revit_version, &mut out.products, &mut wall_reads);
     rf.report_recovery_section(58, RECOVERY_SECTIONS);
+    // --- Electrical equipment named by its panel name (RE-535) ---
+    attach_electrical_equipment_names(rf, &mut out.products);
     // --- Plumbing fixtures whose type draws nothing visible are left out, as
     // Revit leaves them out (RE-363, #1496) ---
     without_invisible_plumbing_fixture_types(rf, revit_version, &mut out.products);
+    // --- The duct or pipe each insulation element covers (#2392) ---
+    attach_insulation_hosts(rf, &mut out.products);
+    // --- Reinforcing bars, those whose centre line is read (RE-543) ---
+    attach_bar_sets(rf, &mut out.products);
     rf.report_recovery_section(59, RECOVERY_SECTIONS);
     // --- Curtain panels that are walls export as curtain walls (RE-72) ---
     // Last, so every step above still sees them as panels.
@@ -874,8 +1020,11 @@ pub fn recover_partition_schema_mvp(
         crate::partition_type_materials::type_material_names(rf, revit_version);
     // The map read by name, where the scan also takes a nested component's
     // materials (RE-203).
-    let (partly_unset, unread_types) =
-        refine_type_materials(rf, revit_version, &mut type_materials, &out);
+    let RefinedTypes {
+        partly_unset,
+        unread: unread_types,
+        unset: refined_unset,
+    } = refine_type_materials(rf, revit_version, &mut type_materials, &out);
     // #1247: these doors and windows are written as such, though nothing read
     // tells whether their type draws geometry; the diagnostics count them.
     if !unread_types.is_empty() {
@@ -923,12 +1072,25 @@ pub fn recover_partition_schema_mvp(
         .filter_map(|element| element.id.map(u64::from))
         .collect();
     let column_joins = crate::native_column_joins::joins(rf, &column_ids).ok();
+    // --- The columns each wall gives way to, for the bodies (RE-522) ---
+    let wall_columns: BTreeMap<u32, Vec<u32>> = out
+        .walls
+        .iter()
+        .filter(|_| WALL_COLUMN_CUT_REVIT_VERSIONS.contains(&revit_version))
+        .filter_map(|wall| {
+            let mut named = wall_cut_by_from_fields(&wall.fields);
+            named.retain(|id| column_ids.contains(&u64::from(*id)));
+            (!named.is_empty()).then_some((wall.id?, named))
+        })
+        .collect();
+    rf.remember_wall_columns(wall_columns);
 
     rf.report_recovery_section(67, RECOVERY_SECTIONS);
     // --- Family instances whose type draws with no material (RE-149, #355) ---
     // An instance whose own material parameters name its materials takes
     // them instead (RE-200).
-    let unset_types = crate::partition_type_materials::unset_material_types(rf, revit_version);
+    let mut unset_types = crate::partition_type_materials::unset_material_types(rf, revit_version);
+    unset_types.extend(refined_unset);
     if !unset_types.is_empty() {
         let instance_materials =
             instance_parameter_material_names(rf, revit_version, &unset_types, &out);
@@ -1010,6 +1172,22 @@ pub fn recover_partition_schema_mvp(
         }
     }
 
+    // --- A wall foundation's material, which its type names (RE-547) ---
+    attach_foundation_materials(rf, &mut out.products);
+    // --- What each solid of a family instance is drawn in, over its type's (RE-550) ---
+    attach_solid_materials(
+        rf,
+        revit_version,
+        [
+            &mut out.walls,
+            &mut out.slabs,
+            &mut out.columns,
+            &mut out.doors,
+            &mut out.windows,
+            &mut out.products,
+        ],
+    );
+
     rf.report_recovery_section(69, RECOVERY_SECTIONS);
     // --- Curtain mullions' and panels' materials, from their types (RE-166, B66) ---
     attach_curtain_materials(rf, revit_version, &mut out.products);
@@ -1017,6 +1195,10 @@ pub fn recover_partition_schema_mvp(
     rf.report_recovery_section(70, RECOVERY_SECTIONS);
     // --- Rendered content (RPC, planting) is `<Unnamed>` (RE-202, #355) ---
     attach_rendered_content_materials(rf, &mut out.products);
+    // --- Stair parts' and railings' materials (RE-548) ---
+    attach_stair_and_railing_materials(rf, revit_version, &mut out.products);
+    // --- The materials of a wall that is a curtain panel (RE-548) ---
+    attach_panel_wall_materials(rf, revit_version, &mut out.products);
 
     rf.report_recovery_section(71, RECOVERY_SECTIONS);
     // --- Each window's opening from its type and transform (RE-93, #227) ---
@@ -1136,6 +1318,31 @@ pub fn recover_partition_schema_mvp(
         rf,
         revit_version,
         out.slabs.iter_mut().chain(out.products.iter_mut()),
+    );
+    // --- The room each family instance is in, by its family where that has a room
+    // calculation point, so after every type is attached (RE-551), and what's still on no
+    // Level, on the storey its bottom gives (RE-553) ---
+    let unplaced = unplaced_elements(&[
+        &out.walls,
+        &out.columns,
+        &out.doors,
+        &out.windows,
+        &out.slabs,
+        &out.products,
+    ]);
+    let own = attach_instance_rooms(rf, &out.rooms, &mut out.products, unplaced);
+    place_on_storeys(
+        rf,
+        revit_version,
+        &own,
+        &mut [
+            &mut out.walls,
+            &mut out.columns,
+            &mut out.doors,
+            &mut out.windows,
+            &mut out.slabs,
+            &mut out.products,
+        ],
     );
     rf.report_recovery_section(RECOVERY_SECTIONS, RECOVERY_SECTIONS);
     Ok(out)

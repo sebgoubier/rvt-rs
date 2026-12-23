@@ -45,7 +45,19 @@ fn main() -> Result<()> {
     let mut rf = RevitFile::open(path)?;
     let opts = Options {
         selected_ids: ids,
-        channels: std::env::var("CANAL").ok().and_then(|c| c.parse().ok()).map_or_else(|| BTreeSet::from([103]), |c: u64| if c == 0 { BTreeSet::new() } else { BTreeSet::from([c]) }),
+        channels: std::env::var("CANAL")
+            .ok()
+            .and_then(|c| c.parse().ok())
+            .map_or_else(
+                || BTreeSet::from([103]),
+                |c: u64| {
+                    if c == 0 {
+                        BTreeSet::new()
+                    } else {
+                        BTreeSet::from([c])
+                    }
+                },
+            ),
         max_graph_values: 4_000_000,
         max_graph_objects: 1_000_000,
         ..Options::default()

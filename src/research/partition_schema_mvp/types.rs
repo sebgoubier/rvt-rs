@@ -232,19 +232,28 @@ pub(super) fn attach_system_type_names(
         Ok(records) => crate::elem_table::declared_ids(&records),
         Err(_) => return,
     };
-    let mut type_ids_by_category: BTreeMap<i64, BTreeSet<u32>> = BTreeMap::new();
-    let mut picks: Vec<(usize, u32)> = Vec::new();
+    let mut element_refs: Vec<(usize, Vec<u64>, i64)> = Vec::new();
+    let mut categories: BTreeSet<i64> = BTreeSet::new();
     for (index, element) in elements.iter().enumerate() {
         let Some((references, category)) = record_references(rf, element) else {
             continue;
         };
-        let type_ids = type_ids_by_category.entry(category).or_insert_with(|| {
-            let records =
-                ptr::scan_type_records(rf, revit_version, category, &declared).unwrap_or_default();
-            ptr::type_definition_ids(&records)
-        });
-        if let Some(type_id) = ptr::unique_type_reference(&references, type_ids) {
-            picks.push((index, type_id));
+        categories.insert(category);
+        element_refs.push((index, references, category));
+    }
+    let categories_vec: Vec<i64> = categories.into_iter().collect();
+    let scanned = ptr::scan_type_records_multi(rf, revit_version, &categories_vec, &declared)
+        .unwrap_or_default();
+    let type_ids_by_category: BTreeMap<i64, BTreeSet<u32>> = scanned
+        .into_iter()
+        .map(|(cat, records)| (cat, ptr::type_definition_ids(&records)))
+        .collect();
+    let mut picks: Vec<(usize, u32)> = Vec::new();
+    for (index, references, category) in element_refs {
+        if let Some(type_ids) = type_ids_by_category.get(&category) {
+            if let Some(type_id) = ptr::unique_type_reference(&references, type_ids) {
+                picks.push((index, type_id));
+            }
         }
     }
     // B45: a railing whose reference list names no type definition holds its
@@ -580,11 +589,42 @@ pub(super) fn attach_wall_sweep_types(
     }
 }
 
-/// Give each pipe, wall sweep and ramp still without a type, or a name of
-/// its own, the type its native record names
-/// ([`crate::native_element_types::system_type_names`], RE-240). Its family
-/// is then its class's system family ([`system_family`]), and a sweep's is
-/// Wall Sweep, as RE-69 names it. A wall sweep and a ramp on the releases of
+/// Name each sub-division of a toposolid as Revit's export does (RE-524):
+/// `Sub-Division:<ElementId>`. A sub-division is a toposolid with no type whose
+/// record names the one it divides.
+pub(super) fn name_sub_divisions(products: &mut [DecodedElement]) {
+    let toposolids: BTreeSet<u32> = products
+        .iter()
+        .filter(|element| element.class == "Toposolid")
+        .filter_map(|element| element.id)
+        .collect();
+    for element in products.iter_mut() {
+        let Some(id) = element.id.filter(|id| toposolids.contains(id)) else {
+            continue;
+        };
+        let typed = element
+            .fields
+            .iter()
+            .any(|(name, _)| name == TYPE_ID_FIELD || name == TYPE_NAME_FIELD);
+        let divides =
+            element_ids_field(element, crate::element_record_level_refs::REFERENCES_FIELD)
+                .iter()
+                .any(|named| toposolids.contains(named));
+        if !typed && divides {
+            element.fields.push((
+                ELEMENT_NAME_FIELD.into(),
+                InstanceField::String(format!("{SUB_DIVISION_NAME}:{id}")),
+            ));
+        }
+    }
+}
+
+/// Give each pipe, conduit, cable tray, flexible duct, wall sweep, ramp, railing and
+/// building pad still without a type, or a name of its own, the type its native record
+/// names ([`crate::native_element_types::system_types_in`], RE-240, RE-526, RE-534). Its family
+/// is then the one its type's record tells, or its class's system family
+/// ([`system_family`]), and a sweep's is Wall Sweep, as RE-69 names it. A wall
+/// sweep and a ramp on the releases of
 /// [`SWEEP_RAMP_NATIVE_TYPE_REVIT_VERSIONS`] only (#1945).
 pub(super) fn attach_native_type_names(
     rf: &mut RevitFile,
@@ -608,14 +648,23 @@ pub(super) fn attach_native_type_names(
     if wanted.is_empty() {
         return;
     }
-    let Ok(found) = crate::native_element_types::system_type_names(rf, &wanted) else {
+    // Every native release, for a wall foundation on 2015 to 2022 (#2333):
+    // wall sweeps and ramps are kept to 2024 above, and recovery's 2015 to 2023
+    // branch types its pipes before this (`attach_native_pipes`). Levels keep
+    // the default releases.
+    let locale = rf.basic_file_info().ok().and_then(|info| info.locale);
+    let Ok(found) = crate::native_element_types::system_types_in(
+        rf,
+        &wanted,
+        crate::native_document::NATIVE_RELEASES,
+    ) else {
         return;
     };
     for element in products.iter_mut() {
-        let Some((type_id, name)) = element.id.and_then(|id| found.get(&u64::from(id))) else {
+        let Some(named) = element.id.and_then(|id| found.get(&u64::from(id))) else {
             continue;
         };
-        let Ok(type_id) = u32::try_from(*type_id) else {
+        let Ok(type_id) = u32::try_from(named.id) else {
             continue;
         };
         element.fields.push((
@@ -625,13 +674,23 @@ pub(super) fn attach_native_type_names(
                 id: type_id,
             },
         ));
-        element
-            .fields
-            .push((TYPE_NAME_FIELD.into(), InstanceField::String(name.clone())));
-        if element.class == "WallSweep" {
+        element.fields.push((
+            TYPE_NAME_FIELD.into(),
+            InstanceField::String(named.name.clone()),
+        ));
+        // A system family's name is not in the file (`system_family`); Revit's
+        // exports name a wall foundation's family `Wall Foundation` (#2318).
+        let family = match element.class.as_str() {
+            "WallSweep" => Some("Wall Sweep"),
+            "StructuralFoundation" => Some("Wall Foundation"),
+            _ => named
+                .family
+                .map(|family| localized_system_family(family, locale.as_deref())),
+        };
+        if let Some(family) = family {
             element.fields.push((
                 FAMILY_NAME_FIELD.into(),
-                InstanceField::String("Wall Sweep".into()),
+                InstanceField::String(family.into()),
             ));
             element.fields.push((
                 FAMILY_NAME_SOURCE_FIELD.into(),
@@ -896,6 +955,7 @@ pub(super) fn attach_family_and_type_names(rf: &mut RevitFile, elements: &mut [D
 /// - a curtain wall (RE-46) is a Curtain Wall, and a railing a Railing;
 /// - a floor is a Floor, and a building pad a Pad;
 /// - a slab edge is a Slab Edge, and a ramp a Ramp (RE-64);
+/// - a toposolid is a Toposolid (RE-524);
 /// - a wall, ceiling or roof whose type has compound layers (`has_layers`)
 ///   is a Basic Wall, a Compound Ceiling or a Basic Roof, since a Curtain
 ///   or Stacked Wall, a Basic Ceiling and Sloped Glazing have none;
@@ -915,6 +975,7 @@ pub fn system_family(class: &str, has_layers: bool) -> Option<&'static str> {
         ("BuildingPad", _) => Some("Pad"),
         ("SlabEdge", _) => Some("Slab Edge"),
         ("Ramp", _) => Some("Ramp"),
+        ("Toposolid", _) => Some("Toposolid"),
         ("Pipe", _) => Some("Pipe Types"),
         ("Wall" | "CurtainWallPanel", true) => Some("Basic Wall"),
         ("Ceiling", true) => Some("Compound Ceiling"),
@@ -930,14 +991,32 @@ pub fn system_family(class: &str, has_layers: bool) -> Option<&'static str> {
 /// language the file is saved in. Four files saved in `PTB` (two Revit
 /// 2023, two Revit 2025) name their walls, floors and roofs this way
 /// in Revit's own export, 28 walls, 3 floors and 1 roof, and no other
-/// system family occurs in them (RE-123). Every other family, and every
-/// other locale, keeps the `ENU` name [`system_family`] gives, which is
+/// system family occurs in them (RE-123). One Revit 2019 file saved in
+/// `CHS` names 2,193 walls 基本墙, 145 floors 楼板 and 9 curtain walls 幕墙
+/// in the Revit API, and the cable trays with fittings of the same owner's
+/// projects 带配件的电缆桥架, as the owner reports (#2397, #2400), with the families of
+/// stairs and their parts, railings and pads (#2414). Two of those, 组合楼梯 and 预浇注楼梯,
+/// are not the words of Autodesk's Chinese help, which has 装配楼梯 and 预制楼梯 in its 2018
+/// to 2021 and 2024 editions: the names here are the program's. Every other family, and
+/// every other locale, keeps the `ENU` name [`system_family`] gives, which is
 /// what the `ENU` files measure.
 pub fn localized_system_family(family: &'static str, locale: Option<&str>) -> &'static str {
     match (locale, family) {
         (Some("PTB"), "Basic Wall") => "Parede básica",
         (Some("PTB"), "Floor") => "Piso",
         (Some("PTB"), "Basic Roof") => "Telhado básico",
+        (Some("CHS"), "Basic Wall") => "基本墙",
+        (Some("CHS"), "Floor") => "楼板",
+        (Some("CHS"), "Curtain Wall") => "幕墙",
+        (Some("CHS"), "Cable Tray with Fittings") => "带配件的电缆桥架",
+        (Some("CHS"), "Railing") => "栏杆扶手",
+        (Some("CHS"), "Pad") => "建筑地坪",
+        (Some("CHS"), "Assembled Stair") => "组合楼梯",
+        (Some("CHS"), "Precast Stair") => "预浇注楼梯",
+        (Some("CHS"), "Cast-In-Place Stair") => "现场浇注楼梯",
+        (Some("CHS"), "Monolithic Run") => "整体梯段",
+        (Some("CHS"), "Non-Monolithic Run") => "非整体梯段",
+        (Some("CHS"), "Monolithic Landing") => "整体平台",
         _ => family,
     }
 }
@@ -1129,5 +1208,81 @@ pub(super) fn attach_wall_type_functions<'a>(
                 },
             ));
         }
+    }
+}
+
+/// Give each Structural Foundations element of a save whose element records
+/// name no class (2015 to 2023, RE-76) its native record's class
+/// ([`NATIVE_RECORD_CLASS_FIELD`]), where that is `ContFooting` (a wall
+/// foundation) or `FamilyInstance`, so the export classes it as it classes a
+/// 2024 to 2027 record (#2281). On `rst_basic`'s 2016 to 2023 saves the native
+/// class splits its 4 wall foundations from its 32 family instances, as the
+/// records do from 2024 (`probe_2281_old_save_foundations`). An element whose
+/// copies disagree is left as it was.
+pub(super) fn attach_native_foundation_classes(
+    rf: &mut RevitFile,
+    revit_version: u32,
+    products: &mut [DecodedElement],
+    slabs: &mut [DecodedElement],
+) {
+    if revit_version >= 2024 {
+        return;
+    }
+    let unclassed = |element: &DecodedElement| {
+        element.class == "StructuralFoundation"
+            && !element
+                .fields
+                .iter()
+                .any(|(name, _)| name == REVIT_CLASS_FIELD)
+    };
+    let wanted: BTreeSet<u64> = products
+        .iter()
+        .chain(slabs.iter())
+        .filter(|element| unclassed(element))
+        .filter_map(|element| element.id.map(u64::from))
+        .collect();
+    if wanted.is_empty() {
+        return;
+    }
+    // Only the record's class is read, so no record's graph is decoded.
+    let options = crate::native_document::Options {
+        selected_ids: wanted.clone(),
+        releases: crate::native_document::NATIVE_RELEASES,
+        graph_classes: Some(BTreeSet::new()),
+        ..crate::native_document::Options::default()
+    };
+    let mut classes: BTreeMap<u64, Option<String>> = BTreeMap::new();
+    let read = crate::native_document::extract_graphs(rf, &options, |record| {
+        let id = record.identity.element_id;
+        if !wanted.contains(&id) {
+            return Ok(());
+        }
+        let class = record
+            .class_name
+            .filter(|class| matches!(class.as_str(), "ContFooting" | "FamilyInstance"));
+        classes
+            .entry(id)
+            .and_modify(|seen| {
+                if *seen != class {
+                    *seen = None;
+                }
+            })
+            .or_insert(class);
+        Ok(())
+    });
+    if read.is_err() {
+        return;
+    }
+    for element in products.iter_mut().chain(slabs.iter_mut()) {
+        if !unclassed(element) {
+            continue;
+        }
+        let Some(Some(class)) = element.id.and_then(|id| classes.get(&u64::from(id))) else {
+            continue;
+        };
+        element.fields.push((
+            NATIVE_RECORD_CLASS_FIELD.into(),
+            InstanceField::String(class.clone()),
+        ));
     }
 }

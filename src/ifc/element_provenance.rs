@@ -944,12 +944,14 @@ fn body_readers(body: &str) -> &'static [&'static str] {
         | crate::element_record_beam_cuts::BEAM_BODY_COLUMN_CUT => &[SELECTED_FRAME_READER],
         ec::WALL_CENTRELINE_BODY_SOURCE | ec::WALL_LAYER_JOIN_BODY_SOURCE => &[
             "bounded_line",
+            "native_wall_line",
             "wall_type_layers",
             "wall_orientation",
             "native_wall",
         ],
         ec::WALL_TAPERED_BODY_SOURCE => &[
             "bounded_line",
+            "native_wall_line",
             "wall_type_layers",
             "wall_orientation",
             "wall_type_face_angle",
@@ -1011,7 +1013,11 @@ fn body_readers(body: &str) -> &'static [&'static str] {
         ec::LANDING_TREAD_BODY_SOURCE => {
             &["native_landing", "native_landing_type", "native_run_type"]
         }
-        ec::LANDING_SLAB_BODY_SOURCE => &["landing_lines", "native_landing", "native_landing_type"],
+        // This table takes each reader's notes under the landing's own ID.
+        // The adjoining flights keep their source notes on their own entries.
+        ec::LANDING_SLAB_BODY_SOURCE | ec::JOINED_LANDING_BODY_SOURCE => {
+            &["landing_lines", "native_landing", "native_landing_type"]
+        }
         crate::partition_area_records::AREA_BOUNDARY_SOURCE => &[
             crate::partition_area_records::AREA_LINES_READER,
             crate::partition_area_records::AREA_POINT_READER,
@@ -1094,6 +1100,24 @@ fn property_readers(name: &str, value: &str) -> &'static [&'static str] {
         },
         ec::WALL_END_SOURCE_PROPERTY => match value {
             ec::WALL_END_AT_JOINED_WALLS_BODY_END_SOURCE => WALL_END_READERS,
+            _ => &[],
+        },
+        // RE-517, RE-520: a beam's or a one-layer wall's ends are the saved
+        // mesh's.
+        super::saved_meshes::BODY_ENDS_SOURCE_PROPERTY => match value {
+            super::saved_meshes::SAVED_MESH_BODY_SOURCE => &["saved_graphics"],
+            _ => &[],
+        },
+        // RE-521: a corner's layers are ordered by the two walls' own records.
+        ec::WALL_LAYER_JOIN_HEIGHT_SOURCE_PROPERTY => match value {
+            ec::WALL_LAYER_JOIN_HEIGHT_SOURCE | ec::WALL_LAYER_JOIN_END_AT_OPENING => {
+                &["native_wall"]
+            }
+            _ => &[],
+        },
+        // RE-522: the columns a wall gives way to are named in its own record.
+        super::wall_columns::WALL_CUT_SOURCE_PROPERTY => match value {
+            super::wall_columns::WALL_CUT_AT_JOINED_COLUMNS => &["native_wall"],
             _ => &[],
         },
         // RE-358: a wall's elevation profile carried on to its end is drawn

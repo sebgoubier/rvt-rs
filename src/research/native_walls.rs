@@ -48,7 +48,7 @@ use crate::graph_value::Fv;
 use crate::RevitFile;
 use crate::native_document::{Options, extract_graphs};
 use crate::native_json::{element_id_i64, identifier_u64};
-use crate::native_wall_types::{functions_of_types, type_function, wall_type_id};
+use crate::native_wall_types::{WallType, type_function, wall_type_id, wall_types};
 
 /// A wall's curve and the joins at its ends, from its native record.
 #[derive(Debug, Clone, PartialEq)]
@@ -66,6 +66,9 @@ pub struct NativeWall {
     /// record's order and this wall included, each with the end it joins
     /// by. Empty where no join lists that end; `None` where several do.
     pub joins: [Option<Vec<(u64, u32)>>; 2],
+    /// Whether the record's list of its joins (`VWallDriver.m_controlJoinsSet`) was read.
+    /// Where it wasn't, [`Self::joins`] is empty at both ends too.
+    pub joins_read: bool,
     /// The `m_wallJoinType` of the join at the curve's start and at its end:
     /// 0 a butt join, 1 a mitre (RE-322). `None` where no join lists that end
     /// or several do.
@@ -84,6 +87,10 @@ pub struct NativeWall {
     /// The wall the `JoinEndGStep.m_omittedTarget` of the curve's start and
     /// of its end names, `None` where it names none (RE-488).
     pub omitted: [Option<u64>; 2],
+    /// The walls whose bodies the same steps join at the curve's start and at its end
+    /// and count as strong: the first `m_weakIdx` of `m_geomJoined` (RE-556). One whose
+    /// id can't be read is `u64::MAX`.
+    pub strong: [Vec<u64>; 2],
     /// Whether the record holds a `JoinToRoofGStep`: a roof or floor joined
     /// to the wall's top or base (RE-488).
     pub roof_joined: bool,
@@ -93,6 +100,14 @@ pub struct NativeWall {
     /// The other element of each `CleanPairGStep` and `CutPairGStep`
     /// (`m_otherId`) and `WallEmbedWallGStep` (`m_instId`).
     pub partners: Vec<u64>,
+    /// The other element of each `CutPairGStep` this wall's own record holds, but
+    /// for a step that says their outlines overlap and their solids don't
+    /// (`m_bOutlinesOverlapWithoutInt`), in ascending order. Where it is a column
+    /// whose body the wall's runs into, Revit's export takes the column out of the
+    /// wall: on all 631 such pairs of the BIM4LCA office's four Revit 2024 files
+    /// (RE-522). What the same step says of another element, or in the column's
+    /// record, is not read.
+    pub cut_by: Vec<u64>,
     /// `m_WallAttributesId`, the type the record names.
     pub type_id: Option<u64>,
 }
@@ -687,6 +702,8 @@ pub struct WallReads {
     top_joins_read: BTreeSet<u64>,
     functions: BTreeMap<u64, i64>,
     functions_read: BTreeSet<u64>,
+    types: BTreeMap<u64, WallType>,
+    types_read: BTreeSet<u64>,
     bearing: BTreeMap<u64, bool>,
     bearing_read: BTreeSet<u64>,
 }
@@ -867,13 +884,50 @@ impl WallReads {
             .copied()
             .filter(|type_id| !self.functions_read.contains(type_id))
             .collect();
-        let found = functions_of_types(rf, &unread)?;
-        self.functions.extend(found);
-        self.functions_read.extend(unread);
+        self.read_types(rf, unread)?;
         Ok(wall_type
             .into_iter()
             .filter_map(|(wall, type_id)| Some((wall, *self.functions.get(&type_id)?)))
             .collect())
+    }
+
+    /// The type each of `walls` names in its own record ([`Self::type_ids`]),
+    /// with what the type's record says of it, reading only the walls and the
+    /// types not read already (#2394). A type whose record is not read is left
+    /// out. [`Self::type_functions`] then finds the types' Functions read.
+    pub fn types(
+        &mut self,
+        rf: &mut RevitFile,
+        walls: &BTreeSet<u64>,
+    ) -> anyhow::Result<BTreeMap<u64, (u64, WallType)>> {
+        let wall_type = self.type_ids(rf, walls)?;
+        let unread: BTreeSet<u64> = wall_type
+            .values()
+            .copied()
+            .filter(|type_id| !self.types_read.contains(type_id))
+            .collect();
+        self.read_types(rf, unread)?;
+        Ok(wall_type
+            .into_iter()
+            .filter_map(|(wall, type_id)| {
+                Some((wall, (type_id, self.types.get(&type_id)?.clone())))
+            })
+            .collect())
+    }
+
+    /// Read the records of `types`, for [`Self::types`] and
+    /// [`Self::type_functions`].
+    fn read_types(&mut self, rf: &mut RevitFile, types: BTreeSet<u64>) -> anyhow::Result<()> {
+        let found = wall_types(rf, &types)?;
+        self.functions.extend(
+            found
+                .iter()
+                .filter_map(|(id, read)| Some((*id, read.function?))),
+        );
+        self.functions_read.extend(&types);
+        self.types.extend(found);
+        self.types_read.extend(types);
+        Ok(())
     }
 }
 
@@ -1083,14 +1137,15 @@ pub fn native_walls_and_top_joins_into(
             }
         }
         let read = record_line(graph).map(|(start, end)| {
-            let controls: Vec<Fv> = graph
+            let controls: Option<Vec<Fv>> = graph
                 .objects
                 .iter()
                 .find(|object| object.class_name == "VWallDriver")
                 .and_then(|driver| driver.fields.get("m_controlJoinsSet"))
                 .and_then(Fv::as_array)
-                .map(|items| items.to_vec())
-                .unwrap_or_default();
+                .map(|items| items.to_vec());
+            let joins_read = controls.is_some();
+            let controls = controls.unwrap_or_default();
             let root = graph.objects.first().map(|object| &object.fields);
             let length = (end[0] - start[0]).hypot(end[1] - start[1]);
             let direction = [(end[0] - start[0]) / length, (end[1] - start[1]) / length];
@@ -1102,6 +1157,7 @@ pub fn native_walls_and_top_joins_into(
                 .collect();
             let mut exposed = [Vec::new(), Vec::new()];
             let mut omitted = [None, None];
+            let mut strong = [Vec::new(), Vec::new()];
             let mut stepped = [false, false];
             for step in graph
                 .objects
@@ -1129,6 +1185,16 @@ pub fn native_walls_and_top_joins_into(
                         .get("m_omittedTarget")
                         .and_then(|target| target.get("m_elemId"))
                         .and_then(identifier_u64);
+                    let count = step.get("m_weakIdx").and_then(Fv::as_u64);
+                    strong[slot] = step
+                        .get("m_geomJoined")
+                        .and_then(Fv::as_array)
+                        .into_iter()
+                        .flatten()
+                        .take(count.map_or(0, |count| usize::try_from(count).unwrap_or(usize::MAX)))
+                        .map(|wall| wall.get("m_elemId").and_then(identifier_u64))
+                        .map(|id| id.unwrap_or(u64::MAX))
+                        .collect();
                 }
             }
             let side_joins = graph
@@ -1164,23 +1230,36 @@ pub fn native_walls_and_top_joins_into(
                 })
                 .map(|other| other.unwrap_or(u64::MAX))
                 .collect();
+            let cut_by: BTreeSet<u64> = graph
+                .objects
+                .iter()
+                .filter(|object| object.class_name == "CutPairGStep")
+                .filter(|object| {
+                    let apart = object.fields.get("m_bOutlinesOverlapWithoutInt");
+                    apart.and_then(Fv::as_bool) != Some(true)
+                })
+                .filter_map(|object| object.fields.get("m_otherId").and_then(identifier_u64))
+                .collect();
             let wall = NativeWall {
                 start,
                 end,
                 flipped: root.and_then(|fields| fields.get("m_isFlipped")?.as_bool()),
                 cross_section: root.and_then(|fields| fields.get("m_wallCrossSection")?.as_i64()),
                 joins: [0, 1].map(|end| end_join(id, &controls, end)),
+                joins_read,
                 join_types: [0, 1].map(|end| end_join_type(id, &controls, end)),
                 shells: None,
                 faces: face_offsets(&planes, start, direction),
                 exposed,
                 omitted,
+                strong,
                 roof_joined: graph
                     .objects
                     .iter()
                     .any(|object| object.class_name == "JoinToRoofGStep"),
                 side_joins,
                 partners,
+                cut_by: cut_by.into_iter().collect(),
                 type_id: None,
             };
             let type_id = root.and_then(|fields| identifier_u64(fields.get("m_WallAttributesId")?));

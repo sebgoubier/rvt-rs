@@ -15,9 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::Result;
 use rvt::RevitFile;
 use rvt::research::native_document::{Options, extract_graphs};
-use rvt::research::native_saved_scene::{
-    extract_at_detail, extract_including_filtered,
-};
+use rvt::research::native_saved_scene::{extract_at_detail, extract_including_filtered};
 use rvt::research::partition_element_records as per;
 
 fn first_id(v: &serde_json::Value) -> Option<u64> {
@@ -44,7 +42,9 @@ fn symbols_of(
     let mut out = Vec::new();
     for object in &graph.objects {
         let json = object.fields.to_json();
-        let serde_json::Value::Object(map) = json else { continue };
+        let serde_json::Value::Object(map) = json else {
+            continue;
+        };
         fields_of
             .entry(object.class_name.to_string())
             .or_insert_with(|| map.keys().cloned().collect::<Vec<_>>().join(","));
@@ -62,7 +62,10 @@ fn symbols_of(
 
 fn main() -> Result<()> {
     let path = std::env::args().nth(1).expect("usage: MODEL.rvt [N]");
-    let n: usize = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(4);
+    let n: usize = std::env::args()
+        .nth(2)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4);
     let mut rf = RevitFile::open(&path)?;
     let release = rf.basic_file_info()?.version;
     let declared = rvt::elem_table::declared_ids(&rvt::elem_table::parse_records(&mut rf)?);
@@ -92,7 +95,10 @@ fn main() -> Result<()> {
 
     println!("== A : scene enregistree");
     for (label, scene) in [
-        ("filtered+hidden d3", extract_including_filtered(&mut rf, &options)),
+        (
+            "filtered+hidden d3",
+            extract_including_filtered(&mut rf, &options),
+        ),
         ("d1", extract_at_detail(&mut rf, &options, 1)),
         ("d2", extract_at_detail(&mut rf, &options, 2)),
     ] {
@@ -116,7 +122,11 @@ fn main() -> Result<()> {
                         m.diagnostics.iter().take(6).collect::<Vec<_>>()
                     );
                 }
-                let seen: BTreeSet<u64> = scene.elements.iter().map(|e| e.identity.element_id).collect();
+                let seen: BTreeSet<u64> = scene
+                    .elements
+                    .iter()
+                    .map(|e| e.identity.element_id)
+                    .collect();
                 let missing: Vec<_> = ids.difference(&seen).collect();
                 if !missing.is_empty() {
                     println!("[{label}] sans enregistrement canal 103 : {missing:?}");

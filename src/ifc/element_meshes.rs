@@ -12,7 +12,9 @@
 //!
 //! - an element with no body, or one whose body yields no triangle, is not
 //!   visited (`build_gltf` gives it a node with no mesh);
-//! - a plain rectangular extrusion is the shared unit cube
+//! - an opening is a void in its host and no mesh of its own, and the element
+//!   it voids is drawn with it cut out (#2341);
+//! - a plain rectangular extrusion with no opening is the shared unit cube
 //!   ([`ElementBody::UnitCube`]) scaled, turned and moved by its matrix;
 //! - every other body is its own mesh in element-local feet;
 //! - a layered element (RE-53) is one mesh per layer, each in its layer's
@@ -27,6 +29,7 @@
 use super::body_geometry::{self, Body, Placement, element_body};
 use super::entities::{IfcEntity, SolidShape};
 use super::gltf::{category_colour, material_for};
+use super::opening_voids::{Cut, Steps, openings_by_host, subtract};
 use super::{IfcModel, MaterialInfo};
 use std::collections::BTreeMap;
 
@@ -73,6 +76,10 @@ pub struct ElementMesh<'a> {
     pub color: [f32; 4],
     /// Where the element's body came from.
     pub provenance: GeometrySource,
+    /// Whether the element is drawn whole although openings void it, because
+    /// cutting them out would take more work than one body may (#2341). The glTF
+    /// export says so in the mesh's name ([`super::gltf::OPENINGS_NOT_CUT`]).
+    pub openings_not_cut: bool,
 }
 
 /// The geometry of an [`ElementMesh`].
@@ -147,6 +154,7 @@ pub fn for_each_element_mesh_with(
                 body,
                 color: mesh_colour(&part.material, model, colours),
                 provenance: draw.provenance,
+                openings_not_cut: draw.openings_not_cut,
             });
         }
     });
@@ -271,6 +279,9 @@ pub(crate) struct ElementDraw<'m> {
     pub provenance: GeometrySource,
     /// `None` for a node with no mesh.
     pub geometry: Option<DrawGeometry>,
+    /// Whether the element's openings are left in its mesh
+    /// ([`ElementMesh::openings_not_cut`]).
+    pub openings_not_cut: bool,
     /// `false` for a mesh whose matrix is not finite: the glTF export still
     /// writes its buffers, then gives its node no mesh (#1845).
     pub drawn: bool,
@@ -571,6 +582,22 @@ fn placement_matrix(placement: &Placement) -> [f32; 16] {
 /// material lists its parts in its one draw).
 pub(crate) fn visit_elements<'m>(model: &'m IfcModel, mut visit: impl FnMut(ElementDraw<'m>)) {
     let materials = ElementMaterials::new(model);
+    // The openings each element is voided by, cut out of its body: neither the
+    // GLB nor a mesh handed to a viewer has a void relation to subtract.
+    let openings = openings_by_host(model);
+    let steps = Steps::new(openings.len());
+    // A mesh without its element's openings, or whole and `true` where the cut
+    // would pass the work limit.
+    let cut = |entity_index: usize, mesh: body_geometry::Mesh| {
+        let Some(voids) = openings.get(&entity_index) else {
+            return (mesh, false);
+        };
+        match subtract(&mesh, voids, &steps) {
+            Cut::Body(cut) => (cut, false),
+            Cut::Untouched => (mesh, false),
+            Cut::Stopped => (mesh, true),
+        }
+    };
     for (entity_index, ent) in model.entities.iter().enumerate() {
         let IfcEntity::BuildingElement {
             ifc_type,
@@ -594,25 +621,23 @@ pub(crate) fn visit_elements<'m>(model: &'m IfcModel, mut visit: impl FnMut(Elem
         let body = element_body(ent, &model.representation_maps);
         let provenance = geometry_source(ent, body);
         let body_matrix = placement_matrix(&placement);
-        let draw = |geometry, drawn, matrix, element_material, parts| ElementDraw {
-            entity_index,
-            ifc_type,
-            name: name.as_str(),
-            element_id,
-            provenance,
-            geometry,
-            drawn,
-            matrix,
-            element_material,
-            parts,
-        };
+        let draw =
+            |geometry, openings_not_cut, drawn, matrix, element_material, parts| ElementDraw {
+                entity_index,
+                ifc_type,
+                name: name.as_str(),
+                element_id,
+                provenance,
+                geometry,
+                openings_not_cut,
+                drawn,
+                matrix,
+                element_material,
+                parts,
+            };
         // RE-53: a layered element is one node per layer, each in its
         // material's colour, all carrying the element's identity.
-        // A body drawn from its saved mesh is Revit's own, its layers already
-        // drawn as its faces' styles: not split again into layer slabs.
-        let layered = element_id
-            .filter(|_| provenance != GeometrySource::SavedMesh)
-            .and_then(|id| model.element_layers.get(&id));
+        let layered = element_id.and_then(|id| model.element_layers.get(&id));
         if let (Some(layers), Some(body)) = (layered, body) {
             let [nx, ny] = layers.exterior_normal;
             let local = [
@@ -634,7 +659,12 @@ pub(crate) fn visit_elements<'m>(model: &'m IfcModel, mut visit: impl FnMut(Elem
                 _ => None,
             };
             if let Some(meshes) = meshes {
-                for (mesh, band) in meshes.into_iter().zip(&layers.layers) {
+                let meshes: Vec<(body_geometry::Mesh, bool)> = meshes
+                    .into_iter()
+                    .map(|mesh| cut(entity_index, mesh))
+                    .collect();
+                let openings_not_cut = meshes.iter().any(|(_, stopped)| *stopped);
+                for ((mesh, _), band) in meshes.into_iter().zip(&layers.layers) {
                     let Some(mesh) = MeshData::new(mesh) else {
                         continue;
                     };
@@ -650,6 +680,7 @@ pub(crate) fn visit_elements<'m>(model: &'m IfcModel, mut visit: impl FnMut(Elem
                     };
                     visit(draw(
                         Some(DrawGeometry::Mesh(mesh)),
+                        openings_not_cut,
                         true,
                         body_matrix,
                         None,
@@ -663,10 +694,11 @@ pub(crate) fn visit_elements<'m>(model: &'m IfcModel, mut visit: impl FnMut(Elem
             }
         }
         // (geometry, matrix, the body's runs of triangles by material: empty
-        // for one material over the whole body)
-        let drawn: Option<(DrawGeometry, [f32; 16], Vec<MaterialRun>)> = match body {
+        // for one material over the whole body, whether its openings are left in)
+        let drawn: Option<(DrawGeometry, [f32; 16], Vec<MaterialRun>, bool)> = match body {
             Some(Body::Extrusion(ex))
                 if ex.profile_override.is_none()
+                    && !openings.contains_key(&entity_index)
                     && [ex.width_feet, ex.depth_feet, ex.height_feet]
                         .iter()
                         .all(|v| v.is_finite() && *v > 0.0) =>
@@ -701,30 +733,56 @@ pub(crate) fn visit_elements<'m>(model: &'m IfcModel, mut visit: impl FnMut(Elem
                         1.0,
                     ],
                     Vec::new(),
+                    false,
                 ))
             }
-            Some(body) => body_geometry::body_mesh(body).and_then(|mut mesh| {
-                // #2112: a door, window or lamp whose parts are of glass and of
-                // other materials, each part drawn at its own material's alpha.
-                let runs = model
-                    .part_materials
-                    .get(&entity_index)
-                    .map(|runs| order_by_material(&mut mesh, runs))
-                    .unwrap_or_default();
+            Some(body) => body_geometry::body_mesh(body).and_then(|mesh| {
+                // #2112, #2426 option 2: a body whose parts name materials is
+                // drawn part by part, each part in its own material's alpha.
+                // Its runs are of its triangles as read, so a body drawn in
+                // parts is not cut.
+                let (mesh, runs, stopped) = match model.part_materials.get(&entity_index) {
+                    Some(runs) => {
+                        let mut mesh = mesh;
+                        let runs = order_by_material(&mut mesh, runs);
+                        (mesh, runs, false)
+                    }
+                    // Its saved mesh has its openings already. Cut again, it
+                    // would lose the faces inside them, which lie on the
+                    // sides of what is cut out.
+                    None if matches!(
+                        provenance,
+                        GeometrySource::SavedMesh | GeometrySource::SavedMeshPartial
+                    ) =>
+                    {
+                        (mesh, Vec::new(), false)
+                    }
+                    None => {
+                        let (mesh, stopped) = cut(entity_index, mesh);
+                        (mesh, Vec::new(), stopped)
+                    }
+                };
                 let mesh = MeshData::new(mesh)?;
-                Some((DrawGeometry::Mesh(mesh), body_matrix, runs))
+                Some((DrawGeometry::Mesh(mesh), body_matrix, runs, stopped))
             }),
             None => None,
         };
-        let Some((geometry, matrix, runs)) = drawn else {
-            visit(draw(None, false, body_matrix, None, Vec::new()));
+        let Some((geometry, matrix, runs, openings_not_cut)) = drawn else {
+            visit(draw(None, false, false, body_matrix, None, Vec::new()));
             continue;
         };
         // The one place every element's transform reaches the file: a matrix
         // that is not finite is drawn as no geometry, as positions that are
         // not finite are, whatever upstream made it (#1845).
         if !matrix.iter().all(|v| v.is_finite()) {
-            visit(draw(Some(geometry), false, matrix, None, Vec::new()));
+            visit(draw(
+                Some(geometry),
+                openings_not_cut,
+                false,
+                matrix,
+                None,
+                Vec::new(),
+            ));
             continue;
         }
         let material = materials.element_material(model, entity_index, ifc_type, *material_index);
@@ -734,9 +792,9 @@ pub(crate) fn visit_elements<'m>(model: &'m IfcModel, mut visit: impl FnMut(Elem
                 material: material.clone(),
             }]
         } else {
-            // A see-through part in its own material, at its alpha; every
-            // other part keeps the element's, drawn opaque in its category's
-            // colour where that is see-through (a window's).
+            // A part whose style names a material takes it, at its alpha; a
+            // part that names none keeps the element's, drawn opaque in its
+            // category's colour where that is see-through (a window's).
             let blended = material_for(&material, model).alpha_mode.as_deref() == Some("BLEND");
             runs.iter()
                 .map(|run| DrawPart {
@@ -749,7 +807,14 @@ pub(crate) fn visit_elements<'m>(model: &'m IfcModel, mut visit: impl FnMut(Elem
                 })
                 .collect()
         };
-        visit(draw(Some(geometry), true, matrix, Some(material), parts));
+        visit(draw(
+            Some(geometry),
+            openings_not_cut,
+            true,
+            matrix,
+            Some(material),
+            parts,
+        ));
     }
 }
 
@@ -767,7 +832,8 @@ pub(crate) struct MaterialRun {
 /// name (each part's triangles and material,
 /// [`super::IfcModel::part_materials`]), and return the spans. Empty, and
 /// `mesh` left as it was, when the runs do not cover its triangles exactly or
-/// name no material and one group only.
+/// no part names a material (all parts keep the element's own). A body whose
+/// parts all name one material is one span in that material (#2426 option 2).
 pub(crate) fn order_by_material(
     mesh: &mut body_geometry::Mesh,
     runs: &[super::PartRun],
@@ -798,9 +864,7 @@ pub(crate) fn order_by_material(
             at += run.triangles;
         }
     }
-    // One group is drawn on its own only when it names a material: a body of one
-    // style (every part's material read), not one of the element's.
-    if groups.len() < 2 && groups.keys().all(Option::is_none) {
+    if groups.len() == 1 && groups.contains_key(&None) {
         return Vec::new();
     }
     let mut triangles = Vec::with_capacity(total * copies);

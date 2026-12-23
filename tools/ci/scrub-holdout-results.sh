@@ -60,7 +60,10 @@
 # (Griffin, 2026-10-29: counts only, never an ElementId or a name): the
 # class-set totals and each class's revit / same / other / absent counts and
 # the extra elements' count by class, the GlobalId agreement counts, and the
-# storey verdict counts by kind, and
+# storey verdict counts by kind, the `bodies by class:` lines of
+# tools/re/bodies_by_class_vs_ifc.py (for each IFC class how many of Revit's
+# bodies rvt-rs's are, and how far apart the rest are as a share of their volume,
+# never the lines under its table, which name a Tag each), and
 # the `mcp answers:` count lines of tools/re/mcp_answers_vs_ifc.py (#1327: the
 # MCP server's answers against the export and Revit's, as counts and verdicts
 # beside an IFC entity name, never an element), the `native levels:` lines of
@@ -115,12 +118,18 @@
 # length or a partition), the `beam lines:` count lines of
 # tools/re/beam_lines_vs_ifc.py (RE-428, RE-506: beams by group, how many of
 # Revit's `Length`, `Span`, `Slope` and `Roll` equal the line's or a cut beam's
-# run, each distance as a power of ten, and the IFC classes of the Axis items,
+# run, each distance as a power of ten, and the IFC classes of the Axis items
+# (a trimmed curve's with its basis class and its trims' kinds),
 # never an id or a length) and the `native readers: beam lines:` count line of
 # probe_2044_cut_beam_lines (RE-506: how many beams a column cuts and how many of
 # those hold a line, never an id), the `site` lines of tools/re/site_vs_ifc.py (#2218:
 # whether each side writes the site's latitude, longitude, turn and north and
-# whether they agree, never an angle of the site), and
+# whether they agree, never an angle of the site), the lines of
+# tools/re/grids_vs_ifc.py and tools/re/systems_vs_ifc.py (RE-539, RE-538: how many
+# grids, axes and MEP systems pair and how many of those are Revit's, as numbers
+# beside fixed words, never a name or a GlobalId), those of
+# tools/re/door_operations_vs_ifc.py (RE-542: how many doors have which value of IFC's own
+# list of operations, never a Tag), and
 # ifc.sha256, the hash of rvt-rs's own export; every other file is deleted.
 set -euo pipefail
 
@@ -197,6 +206,13 @@ for dir in "$RESULTS"/holdout-*/ "$RESULTS"/bimcollab-*/ "$RESULTS"/racadv-*/; d
       grep -E "^panel material sources: (plates in Revit's export [0-9]+, with a material [0-9]+, panels the probe lists [0-9]+, plates scored [0-9]+|records selected [0-9?]+, read [0-9?]+, holding a material [0-9?]+|plates with a source giving exactly Revit's material [0-9]+ of [0-9]+)$" "$f" || true
       grep -E "^panel material references: (Revit's plate materials [0-9]+, named in the file [0-9]+|of those named, [0-9]+ held by no record's body|class [A-Za-z0-9_]+ holds one in [0-9]+ records|Curtain Panels category styles holding a material [0-9]+, naming [0-9]+ materials; Revit's plate material is one of them on [0-9]+ of [0-9]+ plates)$" "$f" || true
       grep -E '^panel material source: (instance|type|ref) [A-Za-z0-9_]+ [][A-Za-z0-9_.]+ ([0-9a-f]{8}|-) present [0-9]+, equal [0-9]+, contains [0-9]+, different [0-9]+$' "$f" || true
+    done
+    # tools/re/bodies_by_class_vs_ifc.py: each class's counts and the total's, as
+    # numbers beside an IFC class name. The lines under the table name a Tag each
+    # and are dropped.
+    for f in "$dir"bodies_by_class_vs_ifc.txt; do
+      [ -f "$f" ] || continue
+      grep -E "^(Ifc[A-Za-z0-9]+|total) +[0-9]+ +[0-9]+ +([0-9]+\.[0-9]%|-)( +[0-9]+){5} +([0-9]+\.[0-9]{2}%|-)$" "$f" | sed -E 's/ +/ /g; s/^/bodies by class: /' || true
     done
     # What Revit's material for each element is against rvt-rs's (RE-82): counts
     # and IFC entity names only.
@@ -334,6 +350,18 @@ for dir in "$RESULTS"/holdout-*/ "$RESULTS"/bimcollab-*/ "$RESULTS"/racadv-*/; d
       # How many elements of each class one file holds that the other does not (#1692): counts beside IFC class names.
       grep -E "^  not paired by Tag: in Revit's only \{(('Ifc[A-Za-z0-9]+': [0-9]+)(, )?)*\}, in rvt-rs's only \{(('Ifc[A-Za-z0-9]+': [0-9]+)(, )?)*\}$" "$f" | sed -E 's/^ +/predefined types: /' || true
     done
+    for f in "$dir"grids_vs_ifc.txt; do
+      [ -f "$f" ] || continue
+      grep -E "^grids: Revit [0-9]+, rvt-rs [0-9]+; same storey and axes [0-9]+, same GlobalId [0-9]+$|^grid axes: Revit [0-9]+, rvt-rs [0-9]+; same line [0-9]+, another line [0-9]+, only Revit's [0-9]+, only rvt-rs's [0-9]+; curved, not compared: Revit [0-9]+, rvt-rs [0-9]+$" "$f" || true
+    done
+    for f in "$dir"systems_vs_ifc.txt; do
+      [ -f "$f" ] || continue
+      grep -E "^systems: Revit [0-9]+, rvt-rs [0-9]+; same GlobalId [0-9]+$|^systems the same by: ((name|ObjectType|class|PredefinedType|Reference|elements|ports) [0-9]+(, )?)+$|^system (elements|ports): Revit [0-9]+, only Revit's [0-9]+, only rvt-rs's [0-9]+$" "$f" || true
+    done
+    for f in "$dir"door_operations_vs_ifc.txt; do
+      [ -f "$f" ] || continue
+      grep -E "^doors: Revit [0-9]+, rvt-rs [0-9]+; both [0-9]+$|^door operations: the same [0-9]+, another [0-9]+, only Revit's [0-9]+, only rvt-rs's [0-9]+, neither [0-9]+$|^door operations, (Revit|rvt-rs): \{(('[A-Z_]+': [0-9]+)(, )?)*\}$" "$f" || true
+    done
     for f in "$dir"names_vs_ifc.txt; do
       [ -f "$f" ] || continue
       grep -E '^ +[0-9]+  (system family|family instance|[a-z ]+) \| Ifc[A-Za-z]+ \| Name (equal|differs) \| ObjectType (equal|differs)$' "$f" | sed 's/^/names: /' || true
@@ -420,7 +448,11 @@ for dir in "$RESULTS"/holdout-*/ "$RESULTS"/bimcollab-*/ "$RESULTS"/racadv-*/; d
     fi
     for f in "$dir"storeys_vs_ifc.txt; do
       [ -f "$f" ] || continue
-      grep -E "^([0-9]+ elements, [0-9]+ not on a storey|against Revit's export:| +[0-9]+  Ifc[A-Za-z0-9]+| +[0-9]+  (same storey as Revit's|on no storey; Revit's is (a storey|another container)|on a storey; Revit contains it in <Ifc[A-Za-z0-9]+>|a different storey from Revit's)|  different, by type: Ifc[A-Za-z0-9]+ [0-9]+(, Ifc[A-Za-z0-9]+ [0-9]+)*)$" "$f" | sed 's/^/storeys: /' || true
+      grep -E "^([0-9]+ elements, [0-9]+ not on a storey|against Revit's export:| +[0-9]+  Ifc[A-Za-z0-9]+| +[0-9]+  (same storey as Revit's|the storey of another of Revit's elements with its Tag|on no storey; Revit's is (a storey|another container)|on a storey; Revit contains it in <Ifc[A-Za-z0-9]+>|a different storey from Revit's)|  different, by type: Ifc[A-Za-z0-9]+ [0-9]+(, Ifc[A-Za-z0-9]+ [0-9]+)*|  different, by type, LevelBindSource and storeys from Revit's:| +[0-9]+  Ifc[A-Za-z0-9]+ [|] [a-z0-9_-]+ [|] ([+-]?[0-9]+|not in Revit's))$" "$f" | sed 's/^/storeys: /' || true
+    done
+    for f in "$dir"rooms_vs_ifc.txt; do
+      [ -f "$f" ] || continue
+      grep -E "^([0-9]+ elements in both files, [0-9]+ spaces| +[0-9]+  (in none, as in Revit's|(in Revit's space|in another space than Revit's|in a space, where Revit has none|in no space, where Revit has one): Ifc[A-Za-z0-9]+ [0-9]+(, Ifc[A-Za-z0-9]+ [0-9]+)*))$" "$f" | sed 's/^/rooms: /' || true
     done
     # The IFC4 schema's findings on the export (#1430), as counts: the number
     # of findings of the default validation and of the EXPRESS rules check,

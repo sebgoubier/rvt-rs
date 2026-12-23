@@ -12,7 +12,11 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let path = args.first().context("usage")?;
     let id: u64 = args[1].parse()?;
-    let geometry: usize = if args[2] == "-" { usize::MAX } else { args[2].parse()? };
+    let geometry: usize = if args[2] == "-" {
+        usize::MAX
+    } else {
+        args[2].parse()?
+    };
     let face_index: usize = args[3].parse()?;
     let mut rf = RevitFile::open(path)?;
     let opts = Options {
@@ -23,10 +27,15 @@ fn main() -> Result<()> {
         ..Options::default()
     };
     extract_graphs(&mut rf, &opts, |r| {
-        let Some(g) = r.graph.as_ref() else { return Ok(()) };
+        let Some(g) = r.graph.as_ref() else {
+            return Ok(());
+        };
         let mut by: BTreeMap<(usize, usize), usize> = BTreeMap::new();
         for e in &g.edges {
-            by.insert((e.source_object_index, e.pointer_offset), e.target_object_index);
+            by.insert(
+                (e.source_object_index, e.pointer_offset),
+                e.target_object_index,
+            );
         }
         let tokens: BTreeMap<u64, usize> = g
             .objects
@@ -56,7 +65,11 @@ fn main() -> Result<()> {
         };
         let ff = fields(face);
         let surf = res(face, &ff["m_pSurf"]).context("surface")?;
-        println!("face #{face} surface {} {}", g.objects[surf].class_name, fields(surf));
+        println!(
+            "face #{face} surface {} {}",
+            g.objects[surf].class_name,
+            fields(surf)
+        );
         let mut loop_ptr = ff["m_pFirstLoop"].clone();
         let mut owner = face;
         let mut n = 0;
@@ -72,9 +85,15 @@ fn main() -> Result<()> {
                 guard += 1;
                 let ef = fields(c);
                 let pair = ef["m_pFace"].as_array().cloned().unwrap_or_default();
-                let side = pair.iter().position(|p| res(c, p) == Some(face)).unwrap_or(9);
+                let side = pair
+                    .iter()
+                    .position(|p| res(c, p) == Some(face))
+                    .unwrap_or(9);
                 let ends = &ef["m_firstAndLastEdgePnts"];
-                let pts = ef["m_interiorEdgePnts"].as_array().cloned().unwrap_or_default();
+                let pts = ef["m_interiorEdgePnts"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
                 let interior = pts.len();
                 let mut lo = [f64::MAX; 2];
                 let mut hi = [f64::MIN; 2];
@@ -86,11 +105,15 @@ fn main() -> Result<()> {
                     }
                 }
                 if interior > 0 {
-                    println!("    interior u {:.3e}..{:.3e} v {:.3e}..{:.3e}", lo[0], hi[0], lo[1], hi[1]);
+                    println!(
+                        "    interior u {:.3e}..{:.3e} v {:.3e}..{:.3e}",
+                        lo[0], hi[0], lo[1], hi[1]
+                    );
                 }
                 println!(
                     "  edge #{c} side {side} uv0 {} uv1 {} interior {interior} curve {:?}",
-                    ends[0]["uv"][side], ends[1]["uv"][side],
+                    ends[0]["uv"][side],
+                    ends[1]["uv"][side],
                     res(c, &ef["m_pCurve"]).map(|k| g.objects[k].class_name.clone())
                 );
                 cur = ef["m_next"].get(side).and_then(|p| res(c, p));

@@ -93,7 +93,8 @@ impl Default for OpenLimits {
     }
 }
 
-/// A stream a resource limit kept rvt-rs from reading whole (#1075). Every
+/// A stream rvt-rs did not read whole, because of a resource limit (#1075) or
+/// because the file does not hold all of it ([`UnreadKind::CutShort`]). Every
 /// reader that needed it went on without it, so what it holds is missing from
 /// whatever the handle produced; [`RevitFile::unread_streams`] lists them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,9 +104,10 @@ pub struct UnreadStream {
     pub name: String,
     /// Its stored size in bytes.
     pub stored_bytes: u64,
-    /// Which limit stopped it.
+    /// Which limit stopped it, or that the file cuts it short.
     pub kind: UnreadKind,
-    /// That limit in bytes.
+    /// That limit in bytes; for [`UnreadKind::CutShort`], how many of its bytes
+    /// could be read.
     pub limit: u64,
 }
 
@@ -121,7 +123,7 @@ pub struct ProjectPhase {
     pub name: Option<String>,
 }
 
-/// Which resource limit stopped a stream ([`UnreadStream`]).
+/// What kept a stream from being read whole ([`UnreadStream`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum UnreadKind {
@@ -135,6 +137,10 @@ pub enum UnreadKind {
     /// [`compression::InflateLimits::max_stream_total_bytes_for`]; those after
     /// the cap were left out.
     InflatedTotalTooLarge,
+    /// Its bytes end, or cannot be read on, before the length the file gives
+    /// it: the file is damaged, or was not copied whole. No limit is to blame,
+    /// and raising one does not help.
+    CutShort,
 }
 
 impl UnreadKind {
@@ -144,6 +150,7 @@ impl UnreadKind {
             Self::StreamTooLarge => "stream_too_large",
             Self::MemberTooLarge => "inflated_member_too_large",
             Self::InflatedTotalTooLarge => "inflated_total_too_large",
+            Self::CutShort => "stream_cut_short",
         }
     }
 }
@@ -157,6 +164,13 @@ impl std::fmt::Display for UnreadStream {
             }
             UnreadKind::InflatedTotalTooLarge => {
                 "inflates past the limit on one stream's inflated total"
+            }
+            UnreadKind::CutShort => {
+                return write!(
+                    f,
+                    "stream {:?} ends after {} of its {} bytes (the file is damaged or was not copied whole), so what it holds is missing",
+                    self.name, self.limit, self.stored_bytes
+                );
             }
         };
         // The name is text from the file and is quoted, as the phase error's is: a
@@ -186,7 +200,8 @@ pub struct RevitFile {
     /// the handle — `RevitFile` never writes — so one inflate serves
     /// all of them.
     inflated: std::collections::HashMap<String, Arc<compression::InflatedStream>>,
-    /// The inflated bytes `inflated` holds, kept under
+    /// The inflated bytes `inflated` holds, and the prepared streams the
+    /// native record walks keep with them, kept under
     /// [`INFLATED_MEMO_BUDGET_BYTES`].
     inflated_bytes: u64,
     /// Every `Partitions/*` stream inflated so far, held or not: the
@@ -288,6 +303,16 @@ pub struct RevitFile {
     /// ElementId, set when the partition's mullions are read, for the pass that
     /// draws them from saved meshes (RE-418).
     mullion_axes: Option<Arc<BTreeMap<u32, [f64; 3]>>>,
+    /// The columns each wall gives way to (RE-522).
+    wall_columns: Option<Arc<BTreeMap<u32, Vec<u32>>>>,
+    /// The solid each door's or window's family cuts out of its wall, where it
+    /// is, in the model's frame (RE-558).
+    opening_solids: Option<Arc<BTreeMap<u32, crate::native_symbol_cuts::CutSolid>>>,
+    /// The walls whose type has one layer (RE-520).
+    one_layer_walls: Option<Arc<BTreeSet<u32>>>,
+    /// The walls whose saved mesh has cuts that no opening is written for (RE-554).
+    walls_with_cuts_left_out: Option<Arc<BTreeSet<u32>>>,
+    uneven_rooms: Option<Arc<BTreeSet<u32>>>,
     /// Memoised `Formats/Latest` classes: a dozen partition readers each
     /// read and parsed the schema again for a few class tags.
     schema_classes_memo: Option<Arc<crate::formats::SchemaClasses>>,
@@ -306,9 +331,22 @@ pub struct RevitFile {
         (u32, u64),
         Arc<BTreeMap<u32, crate::partition_materials::MaterialAppearance>>,
     >,
+    /// Memoised materials as their own records hold them (RE-547): the name and
+    /// appearance steps both read them.
+    material_records: Option<Arc<BTreeMap<u32, crate::partition_materials::MaterialRecord>>>,
+    /// Memoised type-definition records (`partition_type_records::scan_type_records`),
+    /// by release, category and the hash of the declared ids they were read for.
+    type_records: std::collections::HashMap<
+        (u32, i64, u64),
+        Arc<Vec<crate::partition_type_records::PartitionTypeRecord>>,
+    >,
+    /// Memoised parsed `Global/ElemTable` records (`elem_table::parse_records`).
+    elem_table_records: Option<Arc<Vec<crate::elem_table::ElemRecord>>>,
+    /// Memoised declared ElementId set from `Global/ElemTable`.
+    elem_table_declared_ids: Option<Arc<BTreeSet<u32>>>,
     /// Memoised materials each category's graphics styles name (RE-206).
     category_style_materials: Option<Arc<BTreeMap<i64, BTreeSet<u32>>>>,
-    /// Streams a resource limit kept from being read whole (#1075).
+    /// Streams not read whole (#1075): over a limit, or cut short in the file.
     unread_streams: Vec<UnreadStream>,
     /// The readers that stopped at a work budget under this handle's walk
     /// or exports, with how often (#1833, [`crate::budget`]).
@@ -347,6 +385,9 @@ pub struct RevitFile {
     /// check.
     host_panel_instances: BTreeMap<String, Vec<crate::partition_element_records::LeftOutElement>>,
     host_panel_error: Option<(usize, String)>,
+    /// Elements a rule of the recovery left out, by the reason the export
+    /// diagnostics count them under.
+    left_out: BTreeMap<&'static str, Vec<crate::partition_element_records::LeftOutElement>>,
     /// The copy of an element's data each reader took a value from, by
     /// ElementId, noted where the reader chose it (#1360). `None` unless the
     /// export asked for the provenance table: the readers then note nothing.
@@ -578,11 +619,20 @@ impl RevitFile {
             native_record_indexes: BTreeMap::new(),
             mullion_kept_ends: None,
             mullion_axes: None,
+            wall_columns: None,
+            opening_solids: None,
+            one_layer_walls: None,
+            walls_with_cuts_left_out: None,
+            uneven_rooms: None,
             schema_classes_memo: None,
             layout_release_memo: None,
             project_units_memo: None,
             material_names: std::collections::HashMap::new(),
             material_appearances: std::collections::HashMap::new(),
+            material_records: None,
+            type_records: std::collections::HashMap::new(),
+            elem_table_records: None,
+            elem_table_declared_ids: None,
             category_style_materials: None,
             unread_streams: Vec::new(),
             budget_stops: crate::budget::Stops::new(),
@@ -597,12 +647,14 @@ impl RevitFile {
             invisible_type_error: None,
             host_panel_instances: BTreeMap::new(),
             host_panel_error: None,
+            left_out: BTreeMap::new(),
             value_sources: None,
         })
     }
 
-    /// The streams a resource limit kept from being read whole since this
-    /// handle was opened, in the order they were met (#1075). Empty when
+    /// The streams not read whole since this handle was opened, because of a
+    /// resource limit or because the file cuts them short, in the order they
+    /// were met (#1075). Empty when
     /// nothing was cut; when not, the readers went on without them, so
     /// anything produced from this handle is missing what they hold.
     pub fn unread_streams(&self) -> &[UnreadStream] {
@@ -751,6 +803,21 @@ impl RevitFile {
         self.host_panel_error = Some((checked, error));
     }
 
+    /// The elements a rule of the recovery left out, by reason.
+    pub(crate) fn left_out(
+        &self,
+    ) -> &BTreeMap<&'static str, Vec<crate::partition_element_records::LeftOutElement>> {
+        &self.left_out
+    }
+
+    pub(crate) fn note_left_out(
+        &mut self,
+        reason: &'static str,
+        elements: impl IntoIterator<Item = crate::partition_element_records::LeftOutElement>,
+    ) {
+        self.left_out.entry(reason).or_default().extend(elements);
+    }
+
     /// Forget what an earlier production walk noted for its diagnostics: the
     /// Areas left unwritten, the family spaces left out for want of a body,
     /// the error that stopped that check, and the doors and windows written
@@ -767,6 +834,7 @@ impl RevitFile {
         self.invisible_type_error = None;
         self.host_panel_instances.clear();
         self.host_panel_error = None;
+        self.left_out.clear();
         self.unread_type_doors_windows.clear();
         self.disagreeing_type_texts.clear();
         if let Some(noted) = self.value_sources.as_mut() {
@@ -819,8 +887,9 @@ impl RevitFile {
     /// under `reader`, where the record was read once for `from` and `owner`
     /// uses it: a type's parameters, read for the instances of the type
     /// (#1368). The record is `from`'s, so it is listed in `parts` with
-    /// `from`'s id. Does nothing unless [`Self::record_value_sources`] is on
-    /// and `from` has one.
+    /// `from`'s id. One that `owner` takes a second value from its own record
+    /// under keeps its place. Does nothing unless
+    /// [`Self::record_value_sources`] is on and `from` has one.
     pub(crate) fn attribute_value_source(
         &mut self,
         from: u32,
@@ -836,6 +905,10 @@ impl RevitFile {
             .cloned();
         if let Some(mut source) = source {
             source.reader = as_reader.to_string();
+            if from == owner {
+                self.note_value_source(owner, source);
+                return;
+            }
             // The record is the other element's: name it in `parts`.
             if let (true, Some(stream), Some(offset)) = (
                 source.parts.is_empty(),
@@ -963,6 +1036,12 @@ impl RevitFile {
     pub fn release_inflated_partitions(&mut self) {
         self.inflated.clear();
         self.inflated_bytes = 0;
+    }
+
+    /// Count `bytes` a native record walk has held with an inflated copy
+    /// ([`compression::InflatedStream::hold_prepared`]) in the memo's budget.
+    pub(crate) fn count_held_partition_bytes(&mut self, bytes: usize) {
+        self.inflated_bytes = self.inflated_bytes.saturating_add(bytes as u64);
     }
 
     /// Read and inflate every gzip member of `name`, memoised.
@@ -1104,10 +1183,10 @@ impl RevitFile {
         Ok(objects)
     }
 
-    /// Stored stream `name` as the inflate and the native readers take it, its
-    /// checksum pages stripped where the stream has them
-    /// ([`compression::prepare_stream_for_inflate`]): one buffer, stripped in
-    /// place, not the stored bytes and a stripped copy of them (#1075).
+    /// Stored stream `name` as the inflate and the native readers take it,
+    /// without the blocks between its data where it is stored in pages
+    /// ([`compression::prepare_stream_for_inflate`]): one buffer, cut in place,
+    /// not the stored bytes and a second copy of them (#1075).
     pub(crate) fn read_prepared_stream(&mut self, name: &str) -> Result<Vec<u8>> {
         Ok(compression::prepare_stream_owned(
             name,
@@ -1242,6 +1321,69 @@ impl RevitFile {
         self.mullion_axes.clone()
     }
 
+    /// Keep the columns each wall gives way to, by ElementId (RE-522).
+    pub(crate) fn remember_wall_columns(&mut self, columns: BTreeMap<u32, Vec<u32>>) {
+        self.wall_columns = Some(Arc::new(columns));
+    }
+
+    /// The columns each wall gives way to ([`Self::remember_wall_columns`]), or
+    /// none where the partition's columns were not read.
+    pub(crate) fn wall_columns(&self) -> Option<Arc<BTreeMap<u32, Vec<u32>>>> {
+        self.wall_columns.clone()
+    }
+
+    /// Keep the solid each door's or window's family cuts, by ElementId (RE-558).
+    pub(crate) fn remember_opening_solids(
+        &mut self,
+        solids: BTreeMap<u32, crate::native_symbol_cuts::CutSolid>,
+    ) {
+        self.opening_solids = Some(Arc::new(solids));
+    }
+
+    /// The solid each door's or window's family cuts out of its wall
+    /// ([`Self::remember_opening_solids`]), or none where they were not read.
+    pub(crate) fn opening_solids(
+        &self,
+    ) -> Option<Arc<BTreeMap<u32, crate::native_symbol_cuts::CutSolid>>> {
+        self.opening_solids.clone()
+    }
+
+    /// Keep the walls whose type has one layer, by ElementId (RE-520).
+    pub(crate) fn remember_one_layer_walls(&mut self, walls: BTreeSet<u32>) {
+        self.one_layer_walls = Some(Arc::new(walls));
+    }
+
+    /// The walls whose type has one layer ([`Self::remember_one_layer_walls`]),
+    /// or none where the partition's wall types were not read.
+    pub(crate) fn one_layer_walls(&self) -> Option<Arc<BTreeSet<u32>>> {
+        self.one_layer_walls.clone()
+    }
+
+    /// Keep the walls that hold curtain walls alone and lack the opening of one of
+    /// them, by ElementId (RE-554).
+    pub(crate) fn remember_walls_with_cuts_left_out(&mut self, walls: BTreeSet<u32>) {
+        self.walls_with_cuts_left_out = Some(Arc::new(walls));
+    }
+
+    /// The walls whose saved mesh has a cut that no opening is written for
+    /// ([`Self::remember_walls_with_cuts_left_out`]).
+    pub(crate) fn walls_with_cuts_left_out(&self) -> Option<Arc<BTreeSet<u32>>> {
+        self.walls_with_cuts_left_out.clone()
+    }
+
+    /// Keep the rooms and MEP spaces that their outline drawn to their full height
+    /// is not, by ElementId (RE-529): the floor or ceiling steps or slopes, or the
+    /// outline is approximate.
+    pub(crate) fn remember_uneven_rooms(&mut self, rooms: BTreeSet<u32>) {
+        self.uneven_rooms = Some(Arc::new(rooms));
+    }
+
+    /// The rooms [`Self::remember_uneven_rooms`] kept, or none where no room's
+    /// solid was read.
+    pub(crate) fn uneven_rooms(&self) -> Option<Arc<BTreeSet<u32>>> {
+        self.uneven_rooms.clone()
+    }
+
     /// Keep the record index of `channel` a native pass recorded (#1032).
     pub(crate) fn remember_native_record_index(
         &mut self,
@@ -1292,6 +1434,21 @@ impl RevitFile {
         self.material_names.insert(key, names);
     }
 
+    /// The memoised material records (RE-547).
+    pub(crate) fn cached_material_records(
+        &self,
+    ) -> Option<Arc<BTreeMap<u32, crate::partition_materials::MaterialRecord>>> {
+        self.material_records.clone()
+    }
+
+    /// Memoise the material records (RE-547).
+    pub(crate) fn cache_material_records(
+        &mut self,
+        records: Arc<BTreeMap<u32, crate::partition_materials::MaterialRecord>>,
+    ) {
+        self.material_records = Some(records);
+    }
+
     /// The memoised material appearances for `key`.
     pub(crate) fn cached_material_appearances(
         &self,
@@ -1307,6 +1464,48 @@ impl RevitFile {
         appearances: Arc<BTreeMap<u32, crate::partition_materials::MaterialAppearance>>,
     ) {
         self.material_appearances.insert(key, appearances);
+    }
+
+    /// The memoised type-definition records for `(revit_version, category, declared_hash)`.
+    pub(crate) fn cached_type_records(
+        &self,
+        key: (u32, i64, u64),
+    ) -> Option<Arc<Vec<crate::partition_type_records::PartitionTypeRecord>>> {
+        self.type_records.get(&key).cloned()
+    }
+
+    /// Memoise the type-definition records for `(revit_version, category, declared_hash)`.
+    pub(crate) fn cache_type_records(
+        &mut self,
+        key: (u32, i64, u64),
+        records: Arc<Vec<crate::partition_type_records::PartitionTypeRecord>>,
+    ) {
+        self.type_records.insert(key, records);
+    }
+
+    /// The memoised `Global/ElemTable` records, if already parsed.
+    pub(crate) fn cached_elem_table_records(
+        &self,
+    ) -> Option<Arc<Vec<crate::elem_table::ElemRecord>>> {
+        self.elem_table_records.clone()
+    }
+
+    /// Memoise the parsed `Global/ElemTable` records.
+    pub(crate) fn cache_elem_table_records(
+        &mut self,
+        records: Arc<Vec<crate::elem_table::ElemRecord>>,
+    ) {
+        self.elem_table_records = Some(records);
+    }
+
+    /// The memoised declared ElementId set from `Global/ElemTable`.
+    pub(crate) fn cached_elem_table_declared_ids(&self) -> Option<Arc<BTreeSet<u32>>> {
+        self.elem_table_declared_ids.clone()
+    }
+
+    /// Memoise the declared ElementId set from `Global/ElemTable`.
+    pub(crate) fn cache_elem_table_declared_ids(&mut self, ids: Arc<BTreeSet<u32>>) {
+        self.elem_table_declared_ids = Some(ids);
     }
 
     /// The memoised materials each category's graphics styles name (RE-206).
@@ -1724,19 +1923,29 @@ impl RevitFile {
     /// than allocating a potentially multi-GB `Vec`. Use
     /// [`Self::read_stream_with_limit`] to override per-call.
     ///
-    /// A stream refused for its size is recorded in
-    /// [`Self::unread_streams`], since the readers that ask for it go on
+    /// A stream refused for its size, or one the file cuts short, is recorded
+    /// in [`Self::unread_streams`], since the readers that ask for it go on
     /// without it.
     pub fn read_stream(&mut self, name: &str) -> Result<Vec<u8>> {
         let read = self.read_stream_with_limit(name, self.limits.max_stream_bytes);
-        if let Err(Error::TooLarge { size, limit, .. }) = &read {
-            let unread = UnreadStream {
+        let unread = match &read {
+            Err(Error::TooLarge { size, limit, .. }) => Some((
+                self.stream_size(name).unwrap_or(*size),
+                UnreadKind::StreamTooLarge,
+                *limit,
+            )),
+            Err(Error::StreamCutShort { stored, read, .. }) => {
+                Some((*stored, UnreadKind::CutShort, *read))
+            }
+            _ => None,
+        };
+        if let Some((stored_bytes, kind, limit)) = unread {
+            self.note_unread(UnreadStream {
                 name: name.trim_start_matches('/').to_string(),
-                stored_bytes: self.stream_size(name).unwrap_or(*size),
-                kind: UnreadKind::StreamTooLarge,
-                limit: *limit,
-            };
-            self.note_unread(unread);
+                stored_bytes,
+                kind,
+                limit,
+            });
         }
         read
     }
@@ -1746,7 +1955,9 @@ impl RevitFile {
     ///
     /// `max_bytes` is the ceiling on output size. A stream whose
     /// declared size (or read position) exceeds this returns
-    /// [`Error::TooLarge`].
+    /// [`Error::TooLarge`], and one that ends before its declared size
+    /// [`Error::StreamCutShort`]: a file that was not copied whole can still
+    /// open, and half a stream must not pass for all of it.
     pub fn read_stream_with_limit(&mut self, name: &str, max_bytes: u64) -> Result<Vec<u8>> {
         let path = if name.starts_with('/') {
             name.to_string()
@@ -1773,7 +1984,8 @@ impl RevitFile {
         // stream's directory-entry size is a lie (malformed CFB).
         let mut buf = [0u8; 8192];
         loop {
-            let n = stream.read(&mut buf)?;
+            // An error part way is a chain that leads out of the file.
+            let n = stream.read(&mut buf).unwrap_or(0);
             if n == 0 {
                 break;
             }
@@ -1785,6 +1997,13 @@ impl RevitFile {
                 });
             }
             out.extend_from_slice(&buf[..n]);
+        }
+        if (out.len() as u64) < stream_size {
+            return Err(Error::StreamCutShort {
+                name: name.trim_start_matches('/').to_string(),
+                stored: stream_size,
+                read: out.len() as u64,
+            });
         }
         Ok(out)
     }

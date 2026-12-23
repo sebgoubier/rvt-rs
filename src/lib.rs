@@ -66,10 +66,10 @@
 //! ## Format overview
 //!
 //! - **Container**: Microsoft Compound File Binary Format 3.0 (`[MS-CFB]`)
-//! - **Compression**: *truncated-gzip*, a 10-byte gzip header followed by raw
-//!   DEFLATE, and, for the database streams and `Formats/Latest`, stored in
-//!   checksum pages that are stripped before inflating
-//!   ([`compression::inflate_stream_at`]).
+//! - **Compression**: gzip members, and, for the database streams, the
+//!   partitions and `Formats/Latest`, stored in pages with blocks between the
+//!   data that are left out before inflating ([`stream_layout`],
+//!   [`compression::inflate_stream_at`]).
 //! - **Schema**: `Formats/Latest` declares every serialized class and its
 //!   fields ([`formats::parse_schema`]).
 //! - **Elements**: `Global/ElemTable` declares the ElementIds; each element's
@@ -84,7 +84,8 @@
 //! - [`reader`]: [`RevitFile`], the entry point: open a file from a path or bytes, with resource limits
 //! - [`error`]: [`Error`] and [`Result`]
 //! - [`streams`]: names of the OLE streams every Revit file carries
-//! - [`compression`]: truncated-gzip and checksum-paged stream decoding
+//! - [`compression`]: decoding the gzip members of a stream
+//! - [`stream_layout`]: which streams are stored in pages, and their data without the blocks between it
 //! - [`basic_file_info`]: `BasicFileInfo`: version, GUID, build, creator path, worksharing
 //! - [`metadata`]: [`metadata::FileMetadata`]: what a file is, without reading the whole model
 //! - [`part_atom`]: `PartAtom` Atom XML: family identity, OmniClass and taxonomies
@@ -196,6 +197,7 @@ pub mod reader;
 pub mod redact;
 pub mod round_trip;
 pub mod site;
+pub mod stream_layout;
 pub mod streams;
 pub mod transmission_data;
 mod vector_math;
@@ -217,19 +219,22 @@ mod research;
     reason = "keeps every crate::<research module> path working; not every module is named outside research"
 )]
 pub(crate) use research::{
-    builtin_parameters, element_record_beam_cuts, element_record_column_cuts, element_record_level_refs,
-    element_record_plan_profiles, element_record_storeys, element_record_wall_joins, es_refs,
-    evidence, graph_value, identity, native_area_regions, native_column_joins, native_connectors,
-    native_document, native_duct_shapes, native_element, native_element_parameters,
+    builtin_parameters, element_record_beam_cuts, element_record_column_cuts,
+    element_record_level_refs, element_record_plan_profiles, element_record_storeys,
+    element_record_wall_joins, es_refs, evidence, graph_value, identity, native_area_regions,
+    native_assemblies, native_column_joins, native_connectors, native_document,
+    native_door_operations, native_duct_shapes, native_element, native_element_parameters,
     native_element_types, native_empty_faces, native_es_catalog, native_extensible_storage,
-    native_family_forms, native_form_geometry, native_graphics_traversal, native_index,
-    native_instance_materials, native_instance_types, native_json, native_metadata,
-    native_mullion_hosts, native_multistory_stairs, native_parameter_definitions,
+    native_family_forms, native_family_types, native_form_geometry, native_graphics_traversal,
+    native_grids, native_index, native_instance_materials, native_instance_rooms,
+    native_instance_types, native_json, native_metadata, native_mullion_hosts,
+    native_multistory_stairs, native_nested_instances, native_parameter_definitions,
     native_parameters, native_parametric_mesh, native_parametric_surface, native_phases,
-    native_project_units, native_rendered_content, native_saved_mesh, native_saved_scene,
-    native_segments, native_stairs, native_symbol_cuts, native_type_materials, native_wall_cuts,
-    native_wall_types, native_walls, partition_arc_walls, partition_area_boundaries,
-    partition_area_records, partition_beam_axes, partition_column_nodes,
+    native_project_units, native_railing_materials, native_rebar, native_rendered_content,
+    native_saved_mesh, native_saved_scene, native_segments, native_solid_materials,
+    native_stair_materials, native_stairs, native_symbol_cuts, native_type_materials,
+    native_wall_cuts, native_wall_types, native_walls, native_zones, partition_arc_walls,
+    partition_area_boundaries, partition_area_records, partition_beam_axes, partition_column_nodes,
     partition_compound_structure, partition_connector_pairs, partition_curtain_materials,
     partition_curve_fields, partition_design_options, partition_element_records,
     partition_element_records_2023, partition_fitting_sizes, partition_id_objects,
@@ -238,7 +243,7 @@ pub(crate) use research::{
     partition_names, partition_phases, partition_pipe_axes, partition_roof_slopes,
     partition_room_boundaries, partition_room_parameters, partition_scanner, partition_schema_mvp,
     partition_stairs, partition_type_materials, partition_type_parameters, partition_type_records,
-    rect_opening_index, revit_global_ids, schema_registry,
+    rect_opening_index, revit_global_ids, schema_registry, symbol_graphics,
 };
 
 // Python bindings live in their own workspace member crate

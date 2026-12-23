@@ -10,9 +10,11 @@
 //! limit kept unread. What each front end adds on top (writing the file,
 //! refusing an incomplete export, checking the quality mode) stays with it.
 
+#[cfg(feature = "unstable-research")]
+use super::saved_meshes::SavedMeshFidelity;
 use super::saved_meshes::{
-    SavedMeshFidelity, SavedMeshLimits, SavedMeshScope, attach_scoped_with_fidelity_and_control,
-    default_scope, note_not_offered,
+    AttachSwitches, SavedMeshLimits, SavedMeshScope, attach_for_export, default_scope,
+    note_not_offered, withhold_railing_boxes, withhold_toposolid_boxes,
 };
 use super::{
     DiagnosticRvtDocExporter, ExportDiagnostics, ExportQualityMode, IfcModel, PlaceholderExporter,
@@ -22,6 +24,7 @@ use crate::control::WalkerControl;
 use crate::reader::UnreadStream;
 use crate::walker::WalkerLimits;
 use crate::{Result, RevitFile};
+use std::collections::BTreeSet;
 use std::fmt;
 
 /// Which exporter builds the model.
@@ -66,7 +69,7 @@ pub enum SavedMeshChoice {
 
 /// The `rvt-ifc` switches that change the model. [`Default`] is `rvt-ifc` with
 /// no switch.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ExportOptions {
     /// Which exporter builds the model.
@@ -80,7 +83,10 @@ pub struct ExportOptions {
     pub saved_meshes: SavedMeshChoice,
     /// Per-graph resource limits for the Saved mesh pass.
     pub saved_mesh_limits: SavedMeshLimits,
-    /// What the Saved mesh pass reads beyond upstream's measured behaviour.
+    /// What the Saved mesh pass reads beyond the export's own measured
+    /// behaviour ([`SavedMeshFidelity`], off by default). Available with
+    /// `unstable-research`.
+    #[cfg(feature = "unstable-research")]
     pub saved_mesh_fidelity: SavedMeshFidelity,
     /// Draw a family instance from its family's own extrusions where they
     /// reproduce its saved mesh (`--family-extrusions`): implies the saved
@@ -143,6 +149,15 @@ pub struct ExportOptions {
     /// Off by default: a real project's site gives its building's address
     /// away, and reading it is a pass over the file's records.
     pub site: bool,
+    /// Write the model lines of each `OST_SITE` element whose saved graphics
+    /// hold them as an `IfcGeometricSet` in the element's `FootPrint`
+    /// representation (#2424). Off by default: the lines are a second read of
+    /// the saved graphics and only plan-view annotations carry them.
+    pub site_lines: bool,
+    /// Relate each family instance to the shared family instances nested in it, as the whole of
+    /// an `IfcRelAggregates` (`rvt-ifc --nested-parts`, #2368). Off by default: Revit's own
+    /// export writes them unrelated.
+    pub nested_parts: bool,
 }
 
 impl Default for ExportOptions {
@@ -152,6 +167,7 @@ impl Default for ExportOptions {
             mode: ExportQualityMode::Scaffold,
             saved_meshes: SavedMeshChoice::Default,
             saved_mesh_limits: SavedMeshLimits::default(),
+            #[cfg(feature = "unstable-research")]
             saved_mesh_fidelity: SavedMeshFidelity::default(),
             family_extrusions: false,
             revit_property_sets: false,
@@ -161,6 +177,8 @@ impl Default for ExportOptions {
             element_provenance: false,
             export_decisions: false,
             site: false,
+            site_lines: false,
+            nested_parts: false,
         }
     }
 }
@@ -187,7 +205,9 @@ impl ExportOptions {
         self
     }
 
-    /// Set the fidelity switches of this export's Saved mesh pass.
+    /// Set the fidelity switches of this export's Saved mesh pass. Available
+    /// with `unstable-research`.
+    #[cfg(feature = "unstable-research")]
     #[must_use]
     pub fn with_saved_mesh_fidelity(mut self, fidelity: SavedMeshFidelity) -> Self {
         self.saved_mesh_fidelity = fidelity;
@@ -267,6 +287,20 @@ impl ExportOptions {
         self.site = site;
         self
     }
+
+    /// Whether site elements' model lines are written as `FootPrint`.
+    #[must_use]
+    pub fn with_site_lines(mut self, site_lines: bool) -> Self {
+        self.site_lines = site_lines;
+        self
+    }
+
+    /// Whether a family instance is written as the whole of the ones nested in it.
+    #[must_use]
+    pub fn with_nested_parts(mut self, nested_parts: bool) -> Self {
+        self.nested_parts = nested_parts;
+        self
+    }
 }
 
 /// One thing a step reports, which `rvt-ifc` prints on stderr as
@@ -319,6 +353,20 @@ pub enum ExportNote {
     /// Revit's parameter sets could not be read; none were written.
     #[non_exhaustive]
     RevitPropertySetsSkipped {
+        /// The reason.
+        error: String,
+    },
+    /// Family instances related to the ones nested in them (#2368).
+    #[non_exhaustive]
+    NestedParts {
+        /// The instances that others are nested in.
+        wholes: usize,
+        /// The instances nested in them.
+        parts: usize,
+    },
+    /// What is nested in what could not be read; none is related.
+    #[non_exhaustive]
+    NestedPartsSkipped {
         /// The reason.
         error: String,
     },
@@ -483,6 +531,7 @@ impl ExportNote {
             | Self::FamilyRevolutionsSkipped { error }
             | Self::FamilyExtrusionsSkipped { error }
             | Self::RevitPropertySetsSkipped { error }
+            | Self::NestedPartsSkipped { error }
             | Self::RevitSetPlacementSkipped { error }
             | Self::MultistoryStairsSkipped { error }
             | Self::EmbedHostBodiesSkipped { error } => Some(error),
@@ -533,6 +582,13 @@ impl fmt::Display for ExportNote {
             ),
             Self::RevitPropertySetsSkipped { error } => {
                 write!(f, "Revit property sets not written: {error}")
+            }
+            Self::NestedParts { wholes, parts } => write!(
+                f,
+                "{parts} nested family instances related to the {wholes} they are placed in"
+            ),
+            Self::NestedPartsSkipped { error } => {
+                write!(f, "nested family instances not related: {error}")
             }
             Self::RevitSetPlacement {
                 elements,
@@ -724,10 +780,7 @@ pub fn run_export_with_limits_and_control(
     // file, and the diagnostics report every stop it holds (#1833): a step
     // that reads back what an earlier export memoised stops nowhere itself.
     let stops = crate::budget::Notes::open();
-    let run = crate::partition_element_records::with_site_components(
-        options.saved_mesh_fidelity.site_components,
-        || run_export_steps(rf, options, limits, control),
-    );
+    let run = run_export_steps(rf, options, limits, control);
     rf.keep_budget_stops(stops.close());
     let mut run = run?;
     super::record_work_budget_stops(&mut run.diagnostics, rf.budget_stops());
@@ -764,7 +817,7 @@ fn run_export_steps(
     };
     let mut model = result.model;
     let mut diagnostics = result.diagnostics;
-    let decisions = result.decisions;
+    let mut decisions = result.decisions;
     let mut notes = Vec::new();
     // #1359: the rooms of an earlier phase, written because the last phase
     // holds none.
@@ -815,16 +868,26 @@ fn run_export_steps(
             default_scope(rf).map(|_| SavedMeshScope::DoorsAndWindows)
         }
     };
+    // The elements that draw nothing, by index, where the saved graphics are read.
+    let mut draw_nothing: BTreeSet<usize> = BTreeSet::new();
     if let Some(scope) = scope {
-        match attach_scoped_with_fidelity_and_control(
+        #[cfg(feature = "unstable-research")]
+        let switches = AttachSwitches::of(&options.saved_mesh_fidelity);
+        #[cfg(not(feature = "unstable-research"))]
+        let switches = AttachSwitches::default();
+        match attach_for_export(
             rf,
             &mut model,
             scope,
             options.saved_mesh_limits,
-            &options.saved_mesh_fidelity,
+            AttachSwitches {
+                site_lines: options.site_lines,
+                ..switches
+            },
             control,
         ) {
             Ok(report) => {
+                draw_nothing.extend(&report.draw_nothing);
                 recount_exported(&mut diagnostics, &model);
                 if report.candidates > 0 {
                     notes.push(ExportNote::SavedMeshes {
@@ -870,6 +933,60 @@ fn run_export_steps(
         if note_not_offered(&mut model, why) > 0 {
             recount_exported(&mut diagnostics, &model);
         }
+    }
+
+    // #2368: a family instance is the whole of the ones nested in it, where that's asked for.
+    if options.nested_parts && options.kind != ExportKind::Placeholder {
+        match super::nested_parts::attach(rf, &mut model, &mut draw_nothing) {
+            Ok(report) => {
+                recount_exported(&mut diagnostics, &model);
+                notes.push(ExportNote::NestedParts {
+                    wholes: report.wholes,
+                    parts: report.parts,
+                });
+            }
+            Err(error) => {
+                control.check()?;
+                notes.push(ExportNote::NestedPartsSkipped {
+                    error: format!("{error:#}"),
+                });
+            }
+        }
+    }
+    // RE-557: one that draws nothing is no element of Revit's export.
+    let left_out = super::left_out::leave_out(&mut model, &draw_nothing);
+    if !left_out.is_empty() {
+        super::record_left_out(
+            &mut diagnostics.skipped,
+            &mut decisions,
+            super::left_out::DRAWS_NOTHING_REASON,
+            None,
+            left_out,
+            super::ClassesBy::Class,
+        );
+        recount_exported(&mut diagnostics, &model);
+    }
+
+    // #1635 (RE-509), RE-524: a railing or a toposolid the pass did not draw from
+    // its mesh is written with no body rather than its record box.
+    if withhold_railing_boxes(&mut model) + withhold_toposolid_boxes(rf, &mut model) > 0 {
+        recount_exported(&mut diagnostics, &model);
+    }
+
+    // RE-522: a wall gives way to the columns joined to it. After the saved
+    // meshes, which stand a wall of one layer where Revit cut it already.
+    if let Some(columns) = rf.wall_columns() {
+        if super::wall_columns::cut_walls_at_columns(&mut model, &columns) > 0 {
+            recount_exported(&mut diagnostics, &model);
+        }
+    }
+    // RE-558: an opening is the solid its door's or window's family cuts.
+    if let Some(solids) = rf.opening_solids() {
+        super::opening_solids::attach(&mut model, &solids);
+    }
+    // RE-521: a wall's layers don't go on past an opening that takes its end.
+    if super::wall_columns::end_layers_at_openings(&mut model) > 0 {
+        recount_exported(&mut diagnostics, &model);
     }
 
     if options.family_extrusions && options.kind != ExportKind::Placeholder {
@@ -1074,45 +1191,4 @@ fn run_export_steps(
         unread,
         notes,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn export_options_default_fidelity_is_upstream() {
-        let fidelity = SavedMeshFidelity::default();
-        assert_eq!(ExportOptions::default().saved_mesh_fidelity, fidelity);
-        assert_eq!(fidelity.part_style_releases, vec![2024]);
-        assert_eq!(fidelity.accept_partial_coverage, None);
-        assert!(!fidelity.rendered_content_coarse);
-        assert!(!fidelity.rendered_content_fine);
-        assert!(!fidelity.part_materials_all);
-        assert!(!fidelity.hermite_surfaces);
-    }
-
-    #[test]
-    fn viewer_fidelity_reads_rendered_content_coarse() {
-        let viewer = SavedMeshFidelity::viewer();
-        assert!(viewer.rendered_content_coarse);
-        assert!(viewer.rendered_content_fine);
-        assert!(viewer.hermite_surfaces);
-        // Every other switch is upstream's once the viewer's own are put back.
-        assert_eq!(
-            SavedMeshFidelity {
-                rendered_content_coarse: false,
-                rendered_content_fine: false,
-                part_materials_all: false,
-                part_style_releases: SavedMeshFidelity::default().part_style_releases,
-                accept_partial_coverage: None,
-                hermite_surfaces: false,
-                walls_from_saved_mesh: false,
-                slabs_from_saved_mesh: false,
-                site_components: false,
-                ..viewer
-            },
-            SavedMeshFidelity::default()
-        );
-    }
 }
