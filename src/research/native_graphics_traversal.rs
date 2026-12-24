@@ -189,7 +189,9 @@ pub(crate) fn select_graphics_impl<'a>(
     rendered_assets: bool,
     pre2023: bool,
 ) -> GraphicsSelection {
-    let rendered_assets = !pre2023 && rendered_assets;
+    // The viewer reads them on every release; no export of 2015 to 2022 does.
+    let rendered_assets =
+        rendered_assets && (!pre2023 || crate::native_parametric_mesh::on_viewer_route());
     select_graphics_profile(
         graph,
         resolver,
@@ -566,7 +568,7 @@ impl Walker<'_, '_> {
                     return Err("unsupported component instance-info class".into());
                 }
                 let fields = &info_object.fields;
-                let _transform = read_transform(&fields["m_Trf"])?;
+                let transform = read_transform(&fields["m_Trf"])?;
                 if !default_representation(fields, self.pre2023)
                     || fields["m_cda"]["m_pDoc"]["pointer_token"].as_u64() != Some(1)
                     || !fields["m_cda"]["m_pDoc"]["class_tag"].is_null()
@@ -595,6 +597,15 @@ impl Walker<'_, '_> {
                 self.graph = previous;
                 if curves_only {
                     self.result.excluded_non_surface_branches += 1;
+                } else if crate::native_parametric_mesh::on_viewer_route() {
+                    // A pile's shaft is such a component, its cap alone being in
+                    // the element's own graphics: the viewer draws both.
+                    let previous_owner = self.source_owner_id;
+                    self.graph = target;
+                    self.source_owner_id = Some(symbol);
+                    self.visit(0, multiply(matrix, transform), path);
+                    self.graph = previous;
+                    self.source_owner_id = previous_owner;
                 } else {
                     return Err(VIEW_COMPONENT_DIAGNOSTIC.into());
                 }
