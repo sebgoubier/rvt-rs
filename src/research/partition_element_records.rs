@@ -158,6 +158,7 @@ pub const BUILTIN_CATEGORY_NAMES: &[(i64, &str)] = &[
     (-2_001_327, "Structural Beam Systems"),
     (-2_001_330, "Structural Columns"),
     (-2_001_336, "Structural Trusses"),
+    (-2_001_340, "Topography"),
     (-2_001_350, "Specialty Equipment"),
     (-2_001_354, "Structural Stiffeners"),
     (-2_001_360, "Planting"),
@@ -395,6 +396,10 @@ pub const OST_SITE: i64 = -2_001_260;
 /// Autodesk `BuiltInCategory.OST_Toposolid`: terrain, and its sub-divisions
 /// (RE-524).
 pub const OST_TOPOSOLID: i64 = -2_001_079;
+/// Autodesk `BuiltInCategory.OST_Topography`: the terrain surfaces, and their
+/// subregions, drawn before toposolids came with Revit 2024. A file upgraded to a
+/// later release keeps them.
+pub const OST_TOPOGRAPHY: i64 = -2_001_340;
 /// Autodesk `BuiltInCategory.OST_StructConnections`: the bolts, washers, embeds and studs of
 /// steel and concrete connections, families of their own that are mostly nested in others
 /// (RE-560).
@@ -493,7 +498,7 @@ pub const OST_REBAR: i64 = -2_009_000;
 ///
 /// #2392 adds pipe and duct insulation, each an `IfcCovering` of the host it
 /// insulates.
-pub const PRODUCT_RECORD_CATEGORIES: [(i64, &str); 57] = [
+pub const PRODUCT_RECORD_CATEGORIES: [(i64, &str); 58] = [
     (OST_FURNITURE, "Furniture"),
     (OST_CASEWORK, "Casework"),
     (OST_FURNITURE_SYSTEMS, "FurnitureSystem"),
@@ -534,6 +539,7 @@ pub const PRODUCT_RECORD_CATEGORIES: [(i64, &str); 57] = [
     (OST_HARDSCAPE, "Hardscape"),
     (OST_SITE, "Site"),
     (OST_TOPOSOLID, "Toposolid"),
+    (OST_TOPOGRAPHY, "Toposolid"),
     (OST_VERTICAL_CIRCULATION, "VerticalCirculation"),
     (OST_RAMPS, "Ramp"),
     (OST_STAIRS, "Stair"),
@@ -1547,7 +1553,7 @@ pub(crate) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// The categories the exporter recovers instances of, with the class name
 /// each is decoded as: the architectural core plus
 /// [`PRODUCT_RECORD_CATEGORIES`].
-pub const RECOVERED_CATEGORIES: [(i64, &str); 65] = [
+pub const RECOVERED_CATEGORIES: [(i64, &str); 66] = [
     (OST_WALLS, "Wall"),
     (OST_DOORS, "Door"),
     (OST_WINDOWS, "Window"),
@@ -1596,6 +1602,7 @@ pub const RECOVERED_CATEGORIES: [(i64, &str); 65] = [
     (OST_HARDSCAPE, "Hardscape"),
     (OST_SITE, "Site"),
     (OST_TOPOSOLID, "Toposolid"),
+    (OST_TOPOGRAPHY, "Toposolid"),
     (OST_VERTICAL_CIRCULATION, "VerticalCirculation"),
     (OST_RAMPS, "Ramp"),
     (OST_STAIRS, "Stair"),

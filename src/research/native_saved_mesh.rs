@@ -117,6 +117,31 @@ fn point<const N: usize>(v: &Fv) -> Result<[f64; N]> {
 /// The angle, in degrees, within which a stored facet normal must lie of its
 /// facet's winding normal for [`normals_follow_winding`] (RE-342).
 pub const NORMAL_WINDING_TOLERANCE_DEGREES: f64 = 0.1;
+/// Whether `normals` holds one normal per vertex, each of unit length, and no
+/// facet has a corner whose normal points to the facet's back. A facet with no
+/// area says nothing.
+fn vertex_normals_follow_winding(
+    vertices: &[[f64; 3]],
+    triangles: &[[u32; 3]],
+    normals: &[[f64; 3]],
+) -> bool {
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    normals.len() == vertices.len()
+        && normals.iter().all(|n| (dot(*n, *n) - 1.0).abs() < 1e-3)
+        && triangles.iter().all(|t| {
+            let [a, b, c] = t.map(|i| vertices[i as usize]);
+            let u: [f64; 3] = std::array::from_fn(|k| b[k] - a[k]);
+            let v: [f64; 3] = std::array::from_fn(|k| c[k] - a[k]);
+            let facet = [
+                u[1] * v[2] - u[2] * v[1],
+                u[2] * v[0] - u[0] * v[2],
+                u[0] * v[1] - u[1] * v[0],
+            ];
+            let slack = 1e-6 * dot(facet, facet).sqrt();
+            t.iter().all(|&i| dot(normals[i as usize], facet) >= -slack)
+        })
+}
+
 /// Whether `normals` holds one stored normal per facet of `facets` and every
 /// one lies within [`NORMAL_WINDING_TOLERANCE_DEGREES`] of the winding normal
 /// of its facet over `points`. A facet whose corners are collinear or out of
@@ -4713,6 +4738,12 @@ pub(crate) fn graphics_impl<'a>(
                         Ok(t)
                     })
                     .collect::<Result<Vec<_>>>()?;
+                // A terrain surface (`SiteSurface`) stores one normal per point
+                // under binding 0, on its top and on its skirt alike.
+                let vertex_normals = crate::native_parametric_mesh::on_viewer_route()
+                    && topology_class == "FacetedTopology0"
+                    && normals.len() != triangles.len()
+                    && vertex_normals_follow_winding(&vertices, &triangles, &normals);
                 if matches!(topology_class, "FacetedTopology9" | "FacetedTopology8") {
                     ensure!(
                         normals_follow_winding(&vertices, &triangles, &normals),
@@ -4720,7 +4751,7 @@ pub(crate) fn graphics_impl<'a>(
                     );
                 } else {
                     ensure!(
-                        normals.is_empty() || normals.len() == triangles.len(),
+                        normals.is_empty() || normals.len() == triangles.len() || vertex_normals,
                         "unsupported normal cardinality"
                     );
                 }
@@ -4756,6 +4787,14 @@ pub(crate) fn graphics_impl<'a>(
                 let mut expanded_triangles = Vec::new();
                 for (i, t) in triangles.iter().enumerate() {
                     let base = expanded_vertices.len() as u32;
+                    if vertex_normals {
+                        for idx in t {
+                            expanded_vertices.push(vertices[*idx as usize]);
+                            expanded_normals.push(normals[*idx as usize]);
+                        }
+                        expanded_triangles.push([base, base + 1, base + 2]);
+                        continue;
+                    }
                     let normal = if facet_normals {
                         normals[i]
                     } else {
@@ -5892,6 +5931,25 @@ mod tests {
     fn a_gap_just_over_the_bound_stays_refused() {
         let error = joined_ring(square_with_gap(RING_TOUCHING * 1.001), plane_steps).unwrap_err();
         assert_eq!(error.to_string(), "disconnected UV boundary");
+    }
+
+    #[test]
+    fn a_terrain_normal_is_held_to_its_facets() {
+        let vertices = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let up = [[0.0, 0.0, 1.0]; 3];
+        assert!(vertex_normals_follow_winding(&vertices, &[[0, 1, 2]], &up));
+        assert!(!vertex_normals_follow_winding(&vertices, &[[0, 2, 1]], &up));
+        assert!(!vertex_normals_follow_winding(
+            &vertices,
+            &[[0, 1, 2]],
+            &up[..2]
+        ));
+        let long = [[0.0, 0.0, 2.0]; 3];
+        assert!(!vertex_normals_follow_winding(
+            &vertices,
+            &[[0, 1, 2]],
+            &long
+        ));
     }
 
     #[test]

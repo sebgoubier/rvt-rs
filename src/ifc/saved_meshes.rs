@@ -575,13 +575,21 @@ pub fn withhold_railing_boxes(model: &mut IfcModel) -> usize {
 }
 
 /// RE-524: the same for a toposolid or a sub-division of one, whose record box
-/// would bury what stands on it ([`TOPOSOLID_NO_BODY_SOURCE`]).
+/// would bury what stands on it ([`TOPOSOLID_NO_BODY_SOURCE`]). A topography
+/// surface, the terrain of the releases before 2024, is held the same way.
 pub fn withhold_toposolid_boxes(rf: &crate::RevitFile, model: &mut IfcModel) -> usize {
     let categories = rf.walked_builtin_categories();
     withhold_boxes(model, TOPOSOLID_NO_BODY_SOURCE, |_, tag| {
-        tag.and_then(|tag| tag.parse::<u32>().ok())
-            .and_then(|id| categories.get(&id).copied().flatten())
-            == Some(crate::partition_element_records::OST_TOPOSOLID)
+        let category = tag
+            .and_then(|tag| tag.parse::<u32>().ok())
+            .and_then(|id| categories.get(&id).copied().flatten());
+        matches!(
+            category,
+            Some(
+                crate::partition_element_records::OST_TOPOSOLID
+                    | crate::partition_element_records::OST_TOPOGRAPHY
+            )
+        )
     })
 }
 
@@ -829,11 +837,16 @@ fn part_style_materials(
 /// parts name materials Revit's own export does not style that door with
 /// (steel on 66 of the office's doors, pine on 11 of the housing's windows),
 /// while every see-through part's name is one it does (RE-500, row 6).
+///
+/// With `every_part`, a mesh whose style names no material takes the one it names
+/// itself, as a terrain surface's does, and `unstyled` is that of a part which
+/// names none either.
 fn part_material_runs(
     primitives: &[Primitive],
     styles: &BTreeMap<i64, usize>,
     materials: &[super::MaterialInfo],
     every_part: bool,
+    unstyled: Option<usize>,
 ) -> Option<Vec<super::PartRun>> {
     let runs: Vec<super::PartRun> = primitives
         .iter()
@@ -845,7 +858,11 @@ fn part_material_runs(
                 .count();
             super::PartRun {
                 triangles: count,
-                material_index: styles.get(&primitive.render_style_id).copied(),
+                material_index: styles
+                    .get(&primitive.render_style_id)
+                    .or_else(|| styles.get(&primitive.material_id.filter(|_| every_part)?))
+                    .copied()
+                    .or(unstyled),
             }
         })
         .filter(|run| run.triangles > 0)
@@ -1456,6 +1473,29 @@ fn attach_impl(
     // transparency is that material's, as the model read it by name.
     let style_materials = part_style_materials(rf, model, &part_style_releases);
     let part_material_info = model.materials.clone();
+    // A terrain surface with no material of its own is drawn in its category's.
+    let terrain_ids: BTreeSet<u64> = by_id
+        .keys()
+        .copied()
+        .filter(|id| {
+            part_materials_all
+                && u32::try_from(*id)
+                    .ok()
+                    .and_then(|id| categories.get(&id).copied().flatten())
+                    == Some(crate::partition_element_records::OST_TOPOGRAPHY)
+        })
+        .collect();
+    let terrain_material = (!terrain_ids.is_empty())
+        .then(|| {
+            let release = model.global_ids.revit_version?;
+            let material = crate::partition_materials::scan_category_material(
+                rf,
+                release,
+                crate::partition_element_records::OST_TOPOGRAPHY,
+            );
+            style_materials.get(&i64::from(material.ok()??)).copied()
+        })
+        .flatten();
     let mut part_runs: Vec<(usize, Vec<super::PartRun>)> = Vec::new();
     // The Planting and Entourage candidates (rendered content: trees, shrubs,
     // people) whose detail-3 graphics draw nothing and decoded whole, read
@@ -1833,6 +1873,7 @@ fn attach_impl(
                     &style_materials,
                     &part_material_info,
                     every_part,
+                    terrain_material.filter(|_| terrain_ids.contains(&element.identity.element_id)),
                 )
             })
             .flatten()
@@ -4163,7 +4204,7 @@ mod tests {
         let materials = [material("Glass", 0.8), material("Steel", 0.0)];
         let styles = BTreeMap::from([(10, 0), (11, 1)]);
         let primitives = [primitive(10), primitive(11)];
-        let runs = part_material_runs(&primitives, &styles, &materials, true).unwrap();
+        let runs = part_material_runs(&primitives, &styles, &materials, true, None).unwrap();
         let named: Vec<_> = runs
             .iter()
             .map(|r| (r.triangles, r.material_index))
@@ -4176,10 +4217,22 @@ mod tests {
         let materials = [material("Steel", 0.0)];
         let styles = BTreeMap::from([(11, 0)]);
         let primitives = [primitive(11), primitive(11)];
-        let runs = part_material_runs(&primitives, &styles, &materials, true).unwrap();
+        let runs = part_material_runs(&primitives, &styles, &materials, true, None).unwrap();
         let named: Vec<_> = runs.iter().map(|r| r.material_index).collect();
         assert!(named.iter().all(|m| *m == Some(0)), "{named:?}");
         assert_eq!(runs.iter().map(|r| r.triangles).sum::<usize>(), 2);
+    }
+
+    #[test]
+    fn a_terrain_part_takes_its_own_material_then_its_category_s() {
+        let materials = [material("Asphalt", 0.0), material("Grass", 0.0)];
+        let styles = BTreeMap::from([(20, 0)]);
+        let mut named = primitive(10);
+        named.material_id = Some(20);
+        let runs = part_material_runs(&[named, primitive(10)], &styles, &materials, true, Some(1))
+            .unwrap();
+        let indexes: Vec<_> = runs.iter().map(|r| r.material_index).collect();
+        assert_eq!(indexes, [Some(0), Some(1)]);
     }
 
     #[test]
@@ -4188,7 +4241,7 @@ mod tests {
         let materials = [material("Render Material", tiny), material("Glass", 0.8)];
         let styles = BTreeMap::from([(10, 0), (11, 1)]);
         let primitives = [primitive(10), primitive(11)];
-        let runs = part_material_runs(&primitives, &styles, &materials, true).unwrap();
+        let runs = part_material_runs(&primitives, &styles, &materials, true, None).unwrap();
         assert_eq!(runs[0].material_index, Some(0));
         let alpha = (1.0 - materials[0].transparency.unwrap().clamp(0.0, 1.0)) as f32;
         assert_eq!(alpha, 1.0);
@@ -4200,6 +4253,6 @@ mod tests {
         let materials = [material("Steel", 0.0), material("Paint", 0.0)];
         let styles = BTreeMap::from([(10, 0), (11, 1)]);
         let primitives = [primitive(10), primitive(11)];
-        assert!(part_material_runs(&primitives, &styles, &materials, false).is_none());
+        assert!(part_material_runs(&primitives, &styles, &materials, false, None).is_none());
     }
 }
