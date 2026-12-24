@@ -32,6 +32,9 @@ pub struct SelectedGraphics {
     /// The selected carrier belongs to a validated render-library asset filter.
     #[serde(skip)]
     pub(crate) rendered_asset_mesh: bool,
+    /// Reached through a component reference, on the viewer's route alone.
+    #[serde(skip)]
+    pub(crate) component: bool,
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct TraversalDiagnostic {
@@ -298,6 +301,8 @@ struct Walker<'a, 'r> {
     hidden_depth: usize,
     include_filtered: bool,
     filtered_depth: usize,
+    /// How many component references lead here, on the viewer's route.
+    component_depth: usize,
     /// Whether the graphics are a file of Revit 2015 to 2022's, the only ones
     /// a set `m_bHasScale` is read in (RE-342).
     pre2023: bool,
@@ -331,6 +336,7 @@ impl<'a, 'r> Walker<'a, 'r> {
             hidden_depth: 0,
             include_filtered: false,
             filtered_depth: 0,
+            component_depth: 0,
             pre2023: false,
             rendered_assets: false,
             any_scale: false,
@@ -350,6 +356,12 @@ impl<'a, 'r> Walker<'a, 'r> {
 }
 impl Walker<'_, '_> {
     fn fail(&mut self, index: usize, message: &str) {
+        // What fails in a component leaves the component out, no more.
+        let message = if self.component_depth > 0 {
+            VIEW_COMPONENT_DIAGNOSTIC
+        } else {
+            message
+        };
         self.result.diagnostics.push(TraversalDiagnostic {
             object_index: index,
             message: message.into(),
@@ -441,6 +453,7 @@ impl Walker<'_, '_> {
                 hidden: self.hidden_depth > 0,
                 filtered: self.filtered_depth > 0,
                 rendered_asset_mesh: false,
+                component: self.component_depth > 0,
             }),
             // A `GGTag` is a group of one `GPoint`, a point with a test point for
             // selecting it: walked as a group, its point is no surface (RE-401).
@@ -603,7 +616,9 @@ impl Walker<'_, '_> {
                     let previous_owner = self.source_owner_id;
                     self.graph = target;
                     self.source_owner_id = Some(symbol);
+                    self.component_depth += 1;
                     self.visit(0, multiply(matrix, transform), path);
+                    self.component_depth -= 1;
                     self.graph = previous;
                     self.source_owner_id = previous_owner;
                 } else {

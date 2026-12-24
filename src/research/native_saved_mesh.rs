@@ -4538,6 +4538,7 @@ pub(crate) fn graphics_impl<'a>(
         let oi = selected.object_index;
         let obj = &g.objects[oi];
         let mut decoded = Vec::new();
+        let said = out.diagnostics.len();
         let mut hermite_perimeter = None;
         let result = (|| -> Result<()> {
             if obj.class_name == "Geometry" {
@@ -4812,6 +4813,15 @@ pub(crate) fn graphics_impl<'a>(
                 out.primitives.extend(decoded);
             }
             Err(e) => out.diagnostics.push(format!("object {oi}: {e:#}")),
+        }
+        // A component's fault is told as the component left out, which leaves
+        // the element's own mesh as whole as it was without it.
+        if selected.component && out.diagnostics.len() > said {
+            out.diagnostics.truncate(said);
+            out.diagnostics.push(format!(
+                "object {oi}: {}",
+                crate::native_graphics_traversal::VIEW_COMPONENT_DIAGNOSTIC
+            ));
         }
     }
     if hermite_perimeters.values().any(|repaired| !repaired) {
