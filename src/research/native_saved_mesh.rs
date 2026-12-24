@@ -4925,7 +4925,8 @@ mod tests {
         cross, distance_to_chord, isoparametric_axis, joined_ring, joined_ring_keeping,
         normals_follow_winding, planar_points_with, refine_crossing_edge,
         refine_crossing_edge_within, regions_tile, regions_tile_within,
-        retain_boundary_points_within, ring_points_with, split_pinched_rings, within_envelope,
+        retain_boundary_points_within, ring_points_with, split_pinched_rings,
+        vertex_normals_follow_winding, within_envelope,
     };
     use anyhow::Result;
     use std::collections::{BTreeMap, BTreeSet};
