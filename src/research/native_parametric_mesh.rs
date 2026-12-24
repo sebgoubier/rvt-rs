@@ -1555,10 +1555,15 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
         } => {
             // A face whose neighbours the graph does not resolve is refused: what
             // is drawn from it would hold a hole the graph does not show.
-            let (component, narrowed) = ruled_surface_component(g, fi)?;
-            // The viewer never takes the component's one grid: the finest patch of a
-            // body would cut all the others.
-            if !narrowed && !viewer {
+            // The viewer draws each patch on its own grid, whatever its neighbours:
+            // the finest patch of a body would cut all the others, and to look for
+            // them walks the whole graph for every patch.
+            let (component, narrowed) = if viewer {
+                (std::collections::BTreeSet::new(), true)
+            } else {
+                ruled_surface_component(g, fi)?
+            };
+            if !narrowed {
                 // A component `main`'s guard accepted keeps the grid it always
                 // had, one normalized grid across its ruled patches, so that no
                 // export drawn before changes (#1683).

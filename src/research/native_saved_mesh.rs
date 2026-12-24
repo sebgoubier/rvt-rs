@@ -6359,6 +6359,52 @@ mod tests {
             .expect("generated Hermite face graph")
     }
 
+    // A patch between two quarter arcs of radius 2, 3 apart, its sides saved by their ends
+    // alone: the viewer cuts it by its own arcs, though it looks for no neighbour.
+    #[test]
+    fn viewer_ruled_face_follows_its_own_arcs() {
+        let mut value = serde_json::to_value(hermite_face_graph(0., 0.)).unwrap();
+        let objects = value["objects"].as_array_mut().unwrap();
+        let profiles = objects.len();
+        objects[2]["class_name"] = "RuledSurf".into();
+        objects[2]["fields"] = serde_json::json!({
+            "m_orientFlag": true, "m_Envelope": {"m_corners": [[0., 0.], [1., 1.]]},
+            "m_pProfileCurve1": {"pointer_token": profiles + 1, "offset": 0},
+            "m_pProfileCurve2": {"pointer_token": profiles + 2, "offset": 0},
+        });
+        for z in [0., 3.] {
+            let token = objects.len() + 1;
+            objects.push(serde_json::json!({
+                "class_tag": 0, "class_name": "GArc", "token": token,
+                "start": 0, "fields_end": 0,
+                "fields": {
+                    "m_center": [0., 0., z], "m_radius": 2.,
+                    "m_xVec": [1., 0., 0.], "m_yVec": [0., 1., 0.],
+                    "m_endParams": [0., FRAC_PI_2],
+                },
+            }));
+        }
+        let meshes = decode(&graph_of(value));
+        assert!(meshes.diagnostics.is_empty(), "{:?}", meshes.diagnostics);
+        let [mesh] = meshes.primitives.as_slice() else {
+            panic!("one primitive expected: {}", meshes.primitives.len());
+        };
+        // The lateral area of the quarter tube, short by the chords' share alone.
+        let whole = 2. * FRAC_PI_2 * 3.;
+        let drawn: f64 = mesh
+            .triangles
+            .iter()
+            .map(|t| {
+                let [a, b, c] = t.map(|i| mesh.vertices[i as usize]);
+                let (u, v) = (crate::vector_math::sub(b, a), crate::vector_math::sub(c, a));
+                let n = crate::vector_math::cross(u, v);
+                crate::vector_math::dot(n, n).sqrt() / 2.
+            })
+            .sum();
+        assert!(drawn < whole && drawn > whole * 0.995, "{drawn} of {whole}");
+        assert!(mesh.triangles.len() <= 20, "{}", mesh.triangles.len());
+    }
+
     // The research switches read the environment: a run that sets one is not the
     // default these tests describe.
     fn research_environment() -> bool {
