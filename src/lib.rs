@@ -178,6 +178,7 @@ pub mod cli;
 pub mod compression;
 pub mod control;
 pub mod corpus;
+mod difat;
 pub mod elem_table;
 pub mod element_id;
 pub mod elements;
