@@ -5,6 +5,7 @@ use crate::native_parametric_surface::ParametricSurface;
 use crate::native_saved_mesh::FaceMesh;
 use crate::native_saved_mesh::recovery::switch_enabled;
 use crate::vector_math::distance;
+use crate::viewer_density;
 use anyhow::{Context, Result, ensure};
 use std::collections::BTreeMap;
 
@@ -89,6 +90,9 @@ thread_local! {
     /// Whether the faces meshed on this thread are the viewer's
     /// (`SavedMeshFidelity::viewer_faces`), set by [`with_viewer_route`].
     static VIEWER_ROUTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether they are drawn at the exporter's density all the same, set by
+    /// [`with_export_density`].
+    static EXPORT_DENSITY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Run `mesh` with the viewer's route on or off on this thread, restoring the
@@ -111,6 +115,25 @@ pub(crate) fn with_viewer_route<T>(on: bool, mesh: impl FnOnce() -> T) -> T {
 /// ([`with_viewer_route`]).
 pub(crate) fn on_viewer_route() -> bool {
     VIEWER_ROUTE.get()
+}
+
+/// Whether the faces meshed on this thread are drawn at the viewer's density
+/// ([`viewer_density`]): on its route, but for a face drawn again at the exporter's.
+pub(crate) fn at_viewer_density() -> bool {
+    VIEWER_ROUTE.get() && !EXPORT_DENSITY.get()
+}
+
+/// Run `mesh` at the exporter's density on this thread, whatever the route: a face
+/// the viewer's grid cannot draw is tried on it before it is left out.
+pub(crate) fn with_export_density<T>(mesh: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EXPORT_DENSITY.set(self.0);
+        }
+    }
+    let _restore = Restore(EXPORT_DENSITY.replace(true));
+    mesh()
 }
 
 // A face whose trim is the complete rectangle of its parameters (including analytic
@@ -1447,9 +1470,33 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
             .collect::<Result<Vec<_>>>()?
     };
     const CHORD: f64 = 0.001;
+    let viewer = at_viewer_density();
+    // The bound of an arc of radius `r`, and of what has no radius of its own (a
+    // spline, a twist): on the viewer's route half the face's extent stands for it.
+    let arc_chord = |r: f64| -> f64 {
+        if viewer {
+            viewer_density::viewer_chord(r)
+        } else {
+            CHORD
+        }
+    };
+    let face_chord = if viewer {
+        let mut box_ = [[f64::INFINITY; 3], [f64::NEG_INFINITY; 3]];
+        for p in &trim {
+            let p = surface.evaluate(p[0], p[1])?;
+            for k in 0..3 {
+                box_[0][k] = box_[0][k].min(p[k]);
+                box_[1][k] = box_[1][k].max(p[k]);
+            }
+        }
+        viewer_density::viewer_chord(distance(box_[0], box_[1]) / 2.)
+    } else {
+        CHORD
+    };
     let length = |p: [f64; 3]| p.iter().map(|x| x * x).sum::<f64>().sqrt();
     let angular = |r: f64| {
-        (4. * (CHORD / (2. * r.max(CHORD))).min(1.).sqrt().asin()).min(std::f64::consts::FRAC_PI_2)
+        let chord = arc_chord(r);
+        (4. * (chord / (2. * r.max(chord))).min(1.).sqrt().asin()).min(std::f64::consts::FRAC_PI_2)
     };
     let (du, dv) = match &surface {
         ParametricSurface::SurfRev { profile, .. } => match profile {
@@ -1461,7 +1508,13 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
                     .into_iter()
                     .map(|v| (origin[0] + v * direction[0]).hypot(origin[1] + v * direction[1]))
                     .fold(0., f64::max);
-                (angular(radius), 1. / length(*direction))
+                // The generators are straight: the viewer does not divide them.
+                let along = if viewer {
+                    max[1] - min[1]
+                } else {
+                    1. / length(*direction)
+                };
+                (angular(radius), along)
             }
             // A step around the axis bows from its chord by the radius the
             // profile reaches over the face's own `v`: the grid takes the farthest.
@@ -1480,7 +1533,7 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
             // second difference asks for, and a step around the axis takes the
             // farthest the profile reaches.
             Curve::Hermite { .. } => {
-                let steps = profile.spline_steps(min[1], max[1], CHORD);
+                let steps = profile.spline_steps(min[1], max[1], face_chord);
                 let speed = profile.speed(min[1], max[1]);
                 (
                     angular(profile_reach(profile, min[1], max[1], speed)),
@@ -1491,7 +1544,8 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
         ParametricSurface::ConeSurf { half_angle, .. } => {
             // The generators are straight: only the angle needs a chord bound.
             let far = min[1].abs().max(max[1].abs());
-            (angular(far * half_angle.sin()), 1.)
+            let along = if viewer { max[1] - min[1] } else { 1. };
+            (angular(far * half_angle.sin()), along)
         }
         // One step across the face: its grid is the knots added below, every node
         // parameter in it and the cuts the curvature of its patches asks for (RE-460).
@@ -1502,7 +1556,9 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
             // A face whose neighbours the graph does not resolve is refused: what
             // is drawn from it would hold a hole the graph does not show.
             let (component, narrowed) = ruled_surface_component(g, fi)?;
-            if !narrowed {
+            // The viewer never takes the component's one grid: the finest patch of a
+            // body would cut all the others.
+            if !narrowed && !viewer {
                 // A component `main`'s guard accepted keeps the grid it always
                 // had, one normalized grid across its ruled patches, so that no
                 // export drawn before changes (#1683).
@@ -1554,7 +1610,7 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
                             Curve::Ellipse { x_len, y_len, .. } => {
                                 ((r[1] - r[0]).abs() / angular(x_len.max(*y_len))).ceil()
                             }
-                            Curve::Hermite { .. } => c.spline_steps(r[0], r[1], CHORD) as f64,
+                            Curve::Hermite { .. } => c.spline_steps(r[0], r[1], face_chord) as f64,
                         };
                         (chord, steps)
                     };
@@ -1587,7 +1643,7 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
                         Curve::Ellipse { x_len, y_len, .. } => {
                             ((r[1] - r[0]).abs() / angular(x_len.max(*y_len))).ceil()
                         }
-                        Curve::Hermite { .. } => c.spline_steps(r[0], r[1], CHORD) as f64,
+                        Curve::Hermite { .. } => c.spline_steps(r[0], r[1], face_chord) as f64,
                     }
                 };
                 let corner = |u: f64, v: f64| surface.evaluate(u, v);
@@ -1623,7 +1679,12 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
                 // bow, up to the bar, to the twist's, so such a face keeps the margin.
                 let straight = matches!(profile1, Curve::Line { .. })
                     && matches!(profile2, Curve::Line { .. });
-                let cells = twisted / if straight { 4. * CHORD } else { CHORD };
+                let cells = twisted
+                    / if straight {
+                        4. * face_chord
+                    } else {
+                        face_chord
+                    };
                 let n_u = cells
                     .sqrt()
                     .ceil()
@@ -1646,6 +1707,11 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
     // face and left a row of thin cells at each, and none of them but the steps is a
     // vertex a strip beside it would pass by (#1737).
     let axis = |k: usize, step: f64, extra: &[f64]| -> Result<Vec<f64>> {
+        // On the viewer's route a step is only put where the knots leave a gap for it.
+        if viewer {
+            return viewer_density::fill_gaps(min[k], max[k], step, extra.iter().copied(), 20_000)
+                .context("parametric axis budget exceeded");
+        }
         let count = ((max[k] - min[k]) / step).ceil().max(1.);
         ensure!(
             count.is_finite() && count <= 10000.,

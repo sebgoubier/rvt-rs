@@ -216,4 +216,5 @@ pub mod rect_opening_index;
 pub mod revit_global_ids;
 pub mod schema_registry;
 pub mod symbol_graphics;
+pub(crate) mod viewer_density;
 pub mod views;

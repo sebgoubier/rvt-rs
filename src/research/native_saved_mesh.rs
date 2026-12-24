@@ -1,6 +1,7 @@
 //! Tessellation of bounded saved planar and cylindrical BRep faces. No application or vendor runtime.
 use crate::graph_value::Fv;
 use crate::native_parameters::ObjectGraph;
+use crate::viewer_density;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,6 +48,20 @@ impl Default for CylinderTessellationProfile {
         Self {
             chord_error: 0.001,
             max_v_edge: 1.0,
+        }
+    }
+}
+impl CylinderTessellationProfile {
+    /// This profile on a cylinder of `radius`: on the viewer's route the chord
+    /// follows the radius ([`viewer_density::viewer_chord`]), and the generators,
+    /// which are straight, are not divided.
+    fn on_route(self, radius: f64) -> Self {
+        if !crate::native_parametric_mesh::at_viewer_density() {
+            return self;
+        }
+        Self {
+            chord_error: self.chord_error.max(viewer_density::viewer_chord(radius)),
+            max_v_edge: f64::MAX,
         }
     }
 }
@@ -292,6 +307,15 @@ fn retain_boundary_points_within(
 /// How far the chord between two neighbouring points of a crossing edge may leave
 /// the edge (feet): a quarter of the 0.001 ft bar the scorers hold meshes to (#1706).
 const EDGE_SAGITTA: f64 = 2.5e-4;
+/// [`EDGE_SAGITTA`], or on the viewer's route
+/// [`viewer_density::VIEWER_EDGE_SAGITTA`].
+fn edge_sagitta() -> f64 {
+    if crate::native_parametric_mesh::at_viewer_density() {
+        viewer_density::VIEWER_EDGE_SAGITTA
+    } else {
+        EDGE_SAGITTA
+    }
+}
 /// The most times a span between two samples is halved. A halving takes off most of a
 /// chord's deviation (a half, not three quarters, where the point found splits a steep
 /// span unevenly), so a smooth edge settles in a dozen; one still above the bound at
@@ -573,7 +597,7 @@ fn refined_curved_edge(
     let limits = EdgeLimits {
         depth: EDGE_REFINEMENT_DEPTH,
         points: limit.saturating_add(1).min(EDGE_POINT_BUDGET),
-        sagitta: EDGE_SAGITTA,
+        sagitta: edge_sagitta(),
     };
     let refined = refine_crossing_edge_within(&evaluate, origin, normal, original, &limits)
         .map_err(|error| {
@@ -706,7 +730,7 @@ fn refined_cylinder_pair_edge(
         // Half the faces' own chord: at the whole chord, two downpipes on each BIM4LCA
         // housing file part by up to 0.0019 ft between the shared points, past the
         // 0.001 ft they are held to (#2111, RE-496).
-        sagitta: CylinderTessellationProfile::default().chord_error / 2.,
+        sagitta: (CylinderTessellationProfile::default().chord_error / 2.).max(edge_sagitta()),
     };
     // Side 0's points, each with the index of the saved sample it is, if it is one.
     let mut refined = vec![first[0]];
@@ -1061,6 +1085,7 @@ fn refined_plane_edge(
         let cylinder = mesh
             .analytic_surface
             .context("cylinder analytic metadata missing")?;
+        let profile = profile.on_route(cylinder.radius);
         let min: [f64; 2] = std::array::from_fn(|k| {
             mesh.trim_uv
                 .iter()
@@ -1303,7 +1328,7 @@ fn refined_plane_edge(
         let limits = EdgeLimits {
             depth: EDGE_REFINEMENT_DEPTH,
             points: limit.saturating_add(1).min(EDGE_POINT_BUDGET),
-            sagitta: EDGE_SAGITTA,
+            sagitta: edge_sagitta(),
         };
         let mut refined =
             refine_crossing_edge_within(evaluate.as_ref(), origin, normal, &samples, &limits)
@@ -2363,6 +2388,11 @@ fn tessellation_axis(
         min.is_finite() && max.is_finite() && step.is_finite() && step > 0. && max > min,
         "invalid tessellation axis"
     );
+    // On the viewer's route a step is only put where the knots leave a gap for it.
+    if crate::native_parametric_mesh::at_viewer_density() {
+        return viewer_density::fill_gaps(min, max, step, knots, 2_000_000)
+            .context("tessellation axis too large");
+    }
     let count = ((max - min) / step).ceil();
     ensure!(
         count.is_finite() && (1. ..=2_000_000.).contains(&count),
@@ -3549,7 +3579,7 @@ impl SharedStripPlanner<'_, '_> {
             let middle_u = (pair[0][0] + pair[1][0]) * 0.5;
             let v = -signed(self.curve_point([middle_u, 0.])) / v_slope;
             if distance_to_chord(self.curve_point([middle_u, v]), a, b)
-                > EDGE_SAGITTA + EDGE_ON_PLANE
+                > edge_sagitta() + EDGE_ON_PLANE
             {
                 return None;
             }
@@ -3816,6 +3846,7 @@ fn cylinder_face_with_shared_edges(
             && (covered[2] - (trim_max[0] - trim_min[0])).abs() <= tol
             && (covered[3] - (trim_max[1] - trim_min[1])).abs() <= tol
     };
+    let profile = profile.on_route(radius);
     // Keep a full-turn trim from collapsing to coincident seam vertices when a
     // deliberately coarse profile is supplied. This is a geometric validity
     // bound, independent of the analytic chord-error policy.
@@ -4607,7 +4638,15 @@ pub(crate) fn graphics_impl<'a>(
                     // On the viewer's route a plane whose regions have their own
                     // styles is drawn a region a primitive, each with its style,
                     // for the materials by part.
-                    let parts = face_parts_indexed(g, index, fi, hermite, viewer);
+                    let mut parts = face_parts_indexed(g, index, fi, hermite, viewer);
+                    if viewer && !recover_hermite && parts.is_err() {
+                        let fine = crate::native_parametric_mesh::with_export_density(|| {
+                            face_parts_indexed(g, index, fi, HermiteFaces::Bounded, viewer)
+                        });
+                        if fine.is_ok() {
+                            parts = fine;
+                        }
+                    }
                     #[cfg(feature = "unstable-research")]
                     if recover_planar_corner
                         && parts
@@ -4639,10 +4678,20 @@ pub(crate) fn graphics_impl<'a>(
                         parts => parts?,
                     };
                     match parts {
-                        Some(parts) => {
+                        Some(mut parts) => {
                             let face = &g.objects[fi];
                             if let Some(si) = index.resolve(fi, &face.fields["m_pSurf"])? {
                                 let surface = &g.objects[si];
+                                // A plane has no vertex inside its outline.
+                                if viewer && surface.class_name != "Plane" {
+                                    for m in &mut parts {
+                                        viewer_density::thin_interior(
+                                            &mut m.vertices,
+                                            &mut m.normals,
+                                            &mut m.triangles,
+                                        );
+                                    }
+                                }
                                 if surface.class_name == "RuledSurf"
                                     && ["m_pProfileCurve1", "m_pProfileCurve2"].iter().any(|name| {
                                         surface.fields[*name]["pointer_token"].as_u64() == Some(0)
@@ -6419,7 +6468,8 @@ mod tests {
         assert_eq!(HERMITE_MAX_CHORD, 0.032);
         // A trim of 60 points on each of two sides asks over 3,600 triangles by
         // itself, on a flat patch and on a bent one, whatever the chord: the
-        // face is drawn at the coarsest grid, not refused.
+        // face is meshed on the coarsest grid, not refused, and drawn without the
+        // vertices its inside does not need.
         for slope in [0., 1.] {
             let graph = hermite_face_graph_sampled(0., slope, 59);
             let meshes = decode_hermite(&graph, true);
@@ -6427,14 +6477,18 @@ mod tests {
             let [mesh] = meshes.primitives.as_slice() else {
                 panic!("the Hermite face must draw one primitive");
             };
+            let (kept, chord) =
+                hermite_face_with_chord(&graph, 1, HERMITE_TARGET_TRIANGLES_PER_FACE).unwrap();
             assert!(
-                mesh.triangles.len() > HERMITE_TARGET_TRIANGLES_PER_FACE,
+                kept.triangles.len() > HERMITE_TARGET_TRIANGLES_PER_FACE,
+                "{} triangles",
+                kept.triangles.len()
+            );
+            assert!(
+                mesh.triangles.len() * 4 < kept.triangles.len(),
                 "{} triangles",
                 mesh.triangles.len()
             );
-            let (kept, chord) =
-                hermite_face_with_chord(&graph, 1, HERMITE_TARGET_TRIANGLES_PER_FACE).unwrap();
-            assert_eq!(kept.triangles.len(), mesh.triangles.len());
             assert!(chord <= HERMITE_MAX_CHORD, "chord {chord}");
         }
         // A patch bent so far that only the ceiling's chord cuts it in at most 64
@@ -7046,6 +7100,35 @@ mod tests {
     #[test]
     fn shared_curved_edge_that_agrees_meshes() {
         meshes_both_faces(&plane_on_cylinder(0., 0.));
+    }
+
+    // The viewer draws the quarter cylinder on its 8 saved spans, where the export puts
+    // its own steps between them; the plane follows the cylinder on both, point for point.
+    #[test]
+    fn viewer_density_keeps_the_saved_spans_and_the_shared_edge() {
+        let graph = plane_on_cylinder(0., 0.);
+        let triangles = |viewer: bool| {
+            let meshes = decode_on(&graph, viewer);
+            assert!(meshes.diagnostics.is_empty(), "{:?}", meshes.diagnostics);
+            let [plane, cylinder] = meshes.primitives.as_slice() else {
+                panic!("two primitives expected: {}", meshes.primitives.len());
+            };
+            let key = |p: &[f64; 3]| p.map(|x| (x * 1e7).round() as i64);
+            let arc = |vertices: &[[f64; 3]]| -> std::collections::BTreeSet<[i64; 3]> {
+                vertices
+                    .iter()
+                    .filter(|p| p[2].abs() < 1e-9 && (p[0].hypot(p[1]) - 1.).abs() < 1e-9)
+                    .map(key)
+                    .collect()
+            };
+            assert_eq!(arc(&plane.vertices), arc(&cylinder.vertices));
+            cylinder.triangles.len()
+        };
+        assert_eq!(triangles(true), 16);
+        assert!(triangles(false) > 30, "{}", triangles(false));
+        // A face the viewer's grid refuses is drawn at the export's density.
+        let fine = crate::native_parametric_mesh::with_export_density(|| triangles(true));
+        assert_eq!(fine, triangles(false));
     }
 
     // 3e-4 ft (0.09 mm) between the plane and the cylinder's edge, as a road marking

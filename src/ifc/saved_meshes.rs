@@ -746,7 +746,8 @@ pub struct SavedMeshFidelity {
     /// the strict trim joins and a bounded density; a face that fails left out
     /// alone rather than with its geometry; a face split in regions, holes
     /// included, drawn a region a style; the edge and ring joins held to
-    /// 5e-4 ft (0.15 mm).
+    /// 5e-4 ft (0.15 mm); the curved faces at a screen's density, their chord
+    /// following the radius up to 3 mm and their inside thinned within 1.5 mm.
     pub viewer_faces: bool,
     /// Draw a wall from the mesh Revit saved for it wherever that mesh decodes
     /// whole, in place of the extrusion of its record: the mesh is the wall as

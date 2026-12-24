@@ -244,7 +244,7 @@ pub(crate) use research::{
     partition_names, partition_phases, partition_pipe_axes, partition_roof_slopes,
     partition_room_boundaries, partition_room_parameters, partition_scanner, partition_schema_mvp,
     partition_stairs, partition_type_materials, partition_type_parameters, partition_type_records,
-    rect_opening_index, revit_global_ids, schema_registry, symbol_graphics,
+    rect_opening_index, revit_global_ids, schema_registry, symbol_graphics, viewer_density,
 };
 
 // Python bindings live in their own workspace member crate
