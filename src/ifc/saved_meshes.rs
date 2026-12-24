@@ -253,6 +253,71 @@ fn partial_covers_box(entity: &IfcEntity, primitives: &[Primitive], ratio: f64) 
     )
 }
 
+/// The largest share of a mesh's faces, in percent, that may have failed for
+/// [`few_faces_failed`] to draw the rest.
+const FAILED_FACES_PERCENT: usize = 2;
+
+/// Whether a partial mesh lost only a few faces, `failed` beside the `drawn`
+/// ones, and stands for its element's box whatever the turn between the two.
+/// A record's box can be closed on the world's axes around an element that is
+/// turned, and is then wider than the mesh in its own frame, which
+/// [`covers_box`] takes for a missing part. A turn about the vertical keeps the
+/// height, and no side of the box is longer than the diagonal of the mesh in
+/// plan: these two are held to `ratio`. `mesh` and `boxed` are extents.
+fn few_faces_failed(
+    failed: usize,
+    drawn: usize,
+    mesh: [f64; 3],
+    boxed: [f64; 3],
+    ratio: f64,
+) -> bool {
+    failed * 100 <= FAILED_FACES_PERCENT * (failed + drawn)
+        && mesh[2] >= ratio * boxed[2]
+        && mesh[0].hypot(mesh[1]) >= ratio * boxed[0].max(boxed[1])
+}
+
+/// [`few_faces_failed`] for the partial `meshes` of `entity`: every diagnostic
+/// names one face, or a component the view decides on. A whole branch that did
+/// not decode (a symbol, an instance) has no known size and keeps the box.
+fn partial_lost_few_faces(entity: &IfcEntity, meshes: &GraphicsMeshes, ratio: f64) -> bool {
+    let IfcEntity::BuildingElement {
+        location_feet: Some(origin),
+        rotation_radians,
+        extrusion: Some(extrusion),
+        ..
+    } = entity
+    else {
+        return false;
+    };
+    let by_face = meshes.diagnostics.iter().all(|diagnostic| {
+        diagnostic_kind(diagnostic).starts_with("face #")
+            || diagnostic.ends_with(crate::native_graphics_traversal::VIEW_COMPONENT_DIAGNOSTIC)
+    });
+    if extrusion.profile_override.is_some() || !by_face {
+        return false;
+    }
+    let failed = meshes
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic_kind(diagnostic).starts_with("face #"))
+        .count();
+    let (vertices, _) = local_mesh(&meshes.primitives, *origin, *rotation_radians);
+    let Some((low, high)) = vertex_bounds(&vertices) else {
+        return false;
+    };
+    few_faces_failed(
+        failed,
+        meshes.primitives.len(),
+        [0, 1, 2].map(|axis| high[axis] - low[axis]),
+        [
+            extrusion.width_feet,
+            extrusion.depth_feet,
+            extrusion.height_feet,
+        ],
+        ratio,
+    )
+}
+
 /// Whether some face or branch of `meshes` did not decode (RE-224): on the
 /// BIM4LCA office 357 such meshes, none of them Revit's body. Only branches
 /// left out for their view semantics leave a mesh whole.
@@ -1675,6 +1740,7 @@ fn attach_impl(
             let covers = accept_partial_percent.is_some_and(|percent| {
                 let ratio = f64::from(percent) / 100.0;
                 partial_covers_box(&model.entities[*index], primitives, ratio)
+                    || partial_lost_few_faces(&model.entities[*index], &element.meshes, ratio)
             });
             if !covers {
                 report.partial += 1;
@@ -3995,6 +4061,18 @@ mod tests {
             [10.0, 4.0, 3.0],
             0.8
         ));
+    }
+
+    #[test]
+    fn a_few_failed_faces_leave_a_turned_mesh_drawn() {
+        // 300 by 60 turned by 45 degrees: its box on the world's axes is 255 square.
+        let (mesh, boxed) = ([300.0, 60.0, 50.0], [255.0, 255.0, 50.0]);
+        assert!(!covers_box([0.0; 3], mesh, [0.0; 3], boxed, 0.8));
+        assert!(few_faces_failed(2, 998, mesh, boxed, 0.8));
+        // Too many faces lost, a part of the height missing, or of the plan.
+        assert!(!few_faces_failed(30, 970, mesh, boxed, 0.8));
+        assert!(!few_faces_failed(2, 998, [300.0, 60.0, 30.0], boxed, 0.8));
+        assert!(!few_faces_failed(2, 998, [100.0, 60.0, 50.0], boxed, 0.8));
     }
 
     #[test]
