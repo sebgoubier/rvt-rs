@@ -4740,10 +4740,14 @@ pub(crate) fn graphics_impl<'a>(
                     .collect::<Result<Vec<_>>>()?;
                 // A terrain surface (`SiteSurface`) stores one normal per point
                 // under binding 0, on its top and on its skirt alike.
-                let vertex_normals = crate::native_parametric_mesh::on_viewer_route()
+                // Smoothed over a steep cut they can point to a facet's back: the
+                // facets are then drawn with their own winding's normals.
+                let per_vertex = crate::native_parametric_mesh::on_viewer_route()
                     && topology_class == "FacetedTopology0"
                     && normals.len() != triangles.len()
-                    && vertex_normals_follow_winding(&vertices, &triangles, &normals);
+                    && normals.len() == vertices.len();
+                let vertex_normals =
+                    per_vertex && vertex_normals_follow_winding(&vertices, &triangles, &normals);
                 if matches!(topology_class, "FacetedTopology9" | "FacetedTopology8") {
                     ensure!(
                         normals_follow_winding(&vertices, &triangles, &normals),
@@ -4751,7 +4755,7 @@ pub(crate) fn graphics_impl<'a>(
                     );
                 } else {
                     ensure!(
-                        normals.is_empty() || normals.len() == triangles.len() || vertex_normals,
+                        normals.is_empty() || normals.len() == triangles.len() || per_vertex,
                         "unsupported normal cardinality"
                     );
                 }
@@ -4780,7 +4784,7 @@ pub(crate) fn graphics_impl<'a>(
                     });
                     return transform(&mut decoded[0], selected.world_transform);
                 }
-                let facet_normals = !normals.is_empty();
+                let facet_normals = !normals.is_empty() && !per_vertex;
 
                 let mut expanded_vertices = Vec::new();
                 let mut expanded_normals = Vec::new();
