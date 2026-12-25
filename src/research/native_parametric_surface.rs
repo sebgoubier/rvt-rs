@@ -156,6 +156,23 @@ pub enum Curve {
         nodes: Vec<SplineNode>,
         range: [f64; 2],
     },
+    /// Revit's `GNurbSpline`, read on the viewer's route alone.
+    Nurbs {
+        curve: crate::nurbs_curve::NurbsCurve,
+        range: [f64; 2],
+    },
+    /// Revit's `GCylindricalHelix`, `center + radius (cos t x + sin t y) + rise t z`: an
+    /// edge of a spiral stair's run. Read on the viewer's route alone.
+    Helix {
+        center: Point,
+        x: Point,
+        y: Point,
+        z: Point,
+        radius: f64,
+        /// The climb along `z` for a radian of turn.
+        rise: f64,
+        range: [f64; 2],
+    },
 }
 
 impl Curve {
@@ -255,6 +272,41 @@ impl Curve {
                 );
                 Ok(Self::Hermite { nodes, range })
             }
+            "GNurbSpline" if crate::native_parametric_mesh::on_viewer_route() => {
+                let curve = crate::nurbs_curve::NurbsCurve::read(&o.fields)?;
+                let range = range(&o.fields["m_endParams"], "NURBS range")?;
+                let [lo, hi] = curve.domain();
+                ensure!(
+                    range[0] >= lo - 1e-9 && range[1] <= hi + 1e-9,
+                    "NURBS range outside its knots"
+                );
+                Ok(Self::Nurbs { curve, range })
+            }
+            "GCylindricalHelix" if crate::native_parametric_mesh::on_viewer_route() => {
+                let vector = |name: &str| p(&o.fields[name]["m_xyz"], name);
+                let (x, y, z) = (vector("m_xVec")?, vector("m_yVec")?, vector("m_zVec")?);
+                let radius = o.fields["m_radius"].as_f64().context("helix radius")?;
+                let rise = o.fields["m_pitchOver2PI"].as_f64().context("helix pitch")?;
+                ensure!(
+                    radius.is_finite()
+                        && radius > 0.
+                        && rise.is_finite()
+                        && [x, y, z].iter().all(|v| (len(*v) - 1.).abs() <= 1e-6)
+                        && dot(x, y).abs() <= 1e-6
+                        && dot(x, z).abs() <= 1e-6
+                        && dot(y, z).abs() <= 1e-6,
+                    "invalid helix basis"
+                );
+                Ok(Self::Helix {
+                    center: vector("m_basePnt")?,
+                    x,
+                    y,
+                    z,
+                    radius,
+                    rise,
+                    range: range(&o.fields["m_endParams"], "helix range")?,
+                })
+            }
             name => bail!("unsupported parametric profile curve {name}"),
         }
     }
@@ -303,6 +355,19 @@ impl Curve {
                         + h11 * d * b.tangent[k]
                 })
             }
+            Self::Nurbs { curve, range } => curve.at(t.clamp(range[0], range[1])).0,
+            Self::Helix {
+                center,
+                x,
+                y,
+                z,
+                radius,
+                rise,
+                ..
+            } => {
+                let around = mul(add(mul(*x, t.cos()), mul(*y, t.sin())), *radius);
+                add(*center, add(around, mul(*z, rise * t)))
+            }
         }
     }
     /// The parameter range.
@@ -312,7 +377,9 @@ impl Curve {
             Self::Line { range, .. }
             | Self::Arc { range, .. }
             | Self::Ellipse { range, .. }
-            | Self::Hermite { range, .. } => *range,
+            | Self::Hermite { range, .. }
+            | Self::Nurbs { range, .. }
+            | Self::Helix { range, .. } => *range,
         }
     }
     fn derivative(&self, t: f64) -> Point {
@@ -341,14 +408,47 @@ impl Curve {
                         + h11 * b.tangent[k]
                 })
             }
+            Self::Nurbs { curve, range } => curve.at(t.clamp(range[0], range[1])).1,
+            Self::Helix {
+                x,
+                y,
+                z,
+                radius,
+                rise,
+                ..
+            } => {
+                let around = mul(add(mul(*x, -t.sin()), mul(*y, t.cos())), *radius);
+                add(around, mul(*z, *rise))
+            }
+        }
+    }
+    /// The parameters inside the range at which the curve may turn a corner, where a mesh
+    /// needs a vertex (a [`Curve::Nurbs`] of repeated knots, a polyline above all).
+    pub(crate) fn corners(&self) -> Vec<f64> {
+        match self {
+            Self::Nurbs { curve, range } => {
+                let mut corners = curve.corners();
+                corners.retain(|t| *t > range[0] && *t < range[1]);
+                corners
+            }
+            _ => Vec::new(),
         }
     }
     /// How many equal parameter steps between `lo` and `hi` hold a spline's
     /// chord error to `chord` feet (one for any other curve): by the largest
     /// second difference of 64 samples, at most 128 (`SPLINE_STEP_CAP`).
     pub fn spline_steps(&self, lo: f64, hi: f64, chord: f64) -> usize {
-        if !matches!(self, Self::Hermite { .. }) {
+        if !matches!(
+            self,
+            Self::Hermite { .. } | Self::Nurbs { .. } | Self::Helix { .. }
+        ) {
             return 1;
+        }
+        // A helix is cut as its circle is, whatever its turns: 64 samples would miss them.
+        if let Self::Helix { radius, .. } = self {
+            let step = 2. * (1. - (chord / radius).min(1.)).acos();
+            let steps = ((hi - lo) / step.min(std::f64::consts::FRAC_PI_4)).ceil();
+            return (steps as usize).clamp(1, 32 * SPLINE_STEP_CAP);
         }
         const SAMPLES: usize = 64;
         let h = (hi - lo) / SAMPLES as f64;
@@ -471,7 +571,8 @@ impl ParametricSurface {
                             (&profile1, &profile2),
                             (Curve::Point(_), Curve::Arc { .. })
                                 | (Curve::Arc { .. }, Curve::Point(_))
-                        ) && envelope == [[0., 0.], [1., 1.]],
+                        ) && envelope == [[0., 0.], [1., 1.]]
+                            || crate::native_parametric_mesh::loose_trims(),
                         "unqualified collapsed ruled profiles"
                     );
                 }
@@ -497,7 +598,10 @@ impl ParametricSurface {
                 );
                 // Only `v` above the apex is measured (0.81 to 0.93, RE-311):
                 // a face across the apex or on the far nappe is refused.
-                ensure!(envelope[0][1] > 0., "cone face not above its apex");
+                ensure!(
+                    envelope[0][1] > 0. || crate::native_parametric_mesh::loose_trims(),
+                    "cone face not above its apex"
+                );
                 Ok(Self::ConeSurf {
                     apex: p(&s.fields["m_center"], "cone apex")?,
                     x,
@@ -702,7 +806,21 @@ impl ParametricSurface {
         true
     }
 
+    /// The unit normal at `(u, v)`. Where the surface has none there (a cone's apex, a
+    /// side that collapses), a face read loosely takes the one a little further in.
     pub fn normal(&self, u: f64, v: f64) -> Result<Point> {
+        let there = self.regular_normal(u, v);
+        if there.is_ok() || !crate::native_parametric_mesh::loose_trims() {
+            return there;
+        }
+        let [lo, hi] = self.bounds();
+        let inward = |x: f64, k: usize| x + 1e-3 * ((lo[k] + hi[k]) / 2. - x);
+        self.regular_normal(u, inward(v, 1))
+            .or_else(|_| self.regular_normal(inward(u, 0), inward(v, 1)))
+            .or(there)
+    }
+
+    fn regular_normal(&self, u: f64, v: f64) -> Result<Point> {
         let e = self.bounds();
         ensure!(
             u.is_finite()
@@ -1055,4 +1173,33 @@ fn hermite_second_derivatives(
         }
     }
     largest.map(|x| 1.25 * x)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_helix_climbs_as_it_turns() {
+        let helix = Curve::Helix {
+            center: [1., 2., 3.],
+            x: [1., 0., 0.],
+            y: [0., 1., 0.],
+            z: [0., 0., 1.],
+            radius: 2.,
+            rise: 0.5,
+            range: [0., std::f64::consts::PI],
+        };
+        let close = |a: Point, b: Point| len(sub(a, b)) < 1e-9;
+        let turned = std::f64::consts::FRAC_PI_2;
+        assert!(close(helix.eval(0.), [3., 2., 3.]));
+        assert!(close(helix.eval(turned), [1., 4., 3. + 0.5 * turned]));
+        assert!(close(helix.derivative(0.), [0., 2., 0.5]));
+        // Cut like the arc it follows, not taken for a straight edge.
+        let half = helix.spline_steps(0., std::f64::consts::PI, 0.001);
+        assert!(half > 20);
+        // As fine over 16 whole turns, which 64 samples would take for a straight line.
+        let turns = helix.spline_steps(0., 32. * std::f64::consts::PI, 0.001);
+        assert!(turns > 31 * half - 32, "{turns}");
+    }
 }

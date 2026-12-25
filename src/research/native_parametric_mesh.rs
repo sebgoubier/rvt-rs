@@ -79,7 +79,12 @@ fn keeps_saved_chords(surface: &ParametricSurface) -> bool {
     match surface {
         ParametricSurface::RuledSurf {
             profile1, profile2, ..
-        } => matches!(profile1, Curve::Hermite { .. }) || matches!(profile2, Curve::Hermite { .. }),
+        } => [profile1, profile2].iter().any(|c| {
+            matches!(
+                c,
+                Curve::Hermite { .. } | Curve::Nurbs { .. } | Curve::Helix { .. }
+            )
+        }),
         ParametricSurface::SurfRev { .. } | ParametricSurface::ConeSurf { .. } => true,
         // Not measured at a plane on this branch (#1941 predates #2099).
         ParametricSurface::HermiteSurf { .. } => false,
@@ -93,6 +98,9 @@ thread_local! {
     /// Whether they are drawn at the exporter's density all the same, set by
     /// [`with_export_density`].
     static EXPORT_DENSITY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether their trims are read loosely ([`crate::loose_trim`]), set by
+    /// [`or_loosely`].
+    static LOOSE_TRIMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Run `mesh` with the viewer's route on or off on this thread, restoring the
@@ -133,6 +141,34 @@ pub(crate) fn or_at_export_density<T>(
         return drawn;
     }
     with_export_density(mesh).or(drawn)
+}
+
+/// Whether the faces meshed on this thread have their trims read loosely
+/// ([`crate::loose_trim`]): on the viewer's route, for a face refused otherwise.
+pub(crate) fn loose_trims() -> bool {
+    LOOSE_TRIMS.get()
+}
+
+/// `drawn`, or on the viewer's route, where it was refused, what `mesh` draws with loose
+/// trims, at the viewer's density then at the exporter's. The first refusal stands if
+/// both fail.
+pub(crate) fn or_loosely<T>(drawn: Result<T>, mesh: impl Fn() -> Result<T>) -> Result<T> {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LOOSE_TRIMS.set(self.0);
+        }
+    }
+    if drawn.is_ok() || !on_viewer_route() {
+        return drawn;
+    }
+    let _restore = Restore(LOOSE_TRIMS.replace(true));
+    match mesh().or_else(|_| with_export_density(&mesh)) {
+        // Once closed, the outline holds no area: the face draws nothing, and that is no
+        // failure.
+        Err(error) if error.to_string() == "degenerate boundary" => Err(error),
+        loose => loose.or(drawn),
+    }
 }
 
 /// Run `mesh` at the exporter's density on this thread, whatever the route.
@@ -259,10 +295,12 @@ type LoopSegments = (Vec<Vec<[f64; 2]>>, Vec<Option<usize>>);
 /// between its saved points: its other face's surface is a plane, and its samples,
 /// before they are clamped, change both parameters (as the plane's side reads them,
 /// `native_saved_mesh::isoparametric_axis`).
+#[allow(clippy::too_many_arguments)]
 fn loop_segments(
     g: &ObjectGraph,
     fi: usize,
     li: usize,
+    surface: &ParametricSurface,
     env: [[f64; 2]; 2],
     least: usize,
     saved_chords: bool,
@@ -331,16 +369,39 @@ fn loop_segments(
     );
     for segment in &mut segments {
         for p in segment {
-            for k in 0..2 {
-                ensure!(
-                    p[k] >= env[0][k] - 1e-7 && p[k] <= env[1][k] + 1e-7,
-                    "trim outside surface envelope"
-                );
-                p[k] = p[k].clamp(env[0][k], env[1][k]);
-            }
+            let held = std::array::from_fn(|k| p[k].clamp(env[0][k], env[1][k]));
+            ensure!(
+                (0..2).all(|k| (p[k] - held[k]).abs() <= 1e-7)
+                    || loose_trims() && brought_in_unseen(surface, env, *p, held)?,
+                "trim outside surface envelope"
+            );
+            *p = held;
         }
     }
     Ok((segments, chord_edges))
+}
+
+/// Whether the sample `p`, outside the envelope `env`, may be taken for `held`, its nearest
+/// point there: read loosely, where no screen shows the move (`loose_trim::JOINS`).
+/// Farther out the envelope is not the face's, and the samples brought in would draw a
+/// part of it for the whole.
+fn brought_in_unseen(
+    surface: &ParametricSurface,
+    env: [[f64; 2]; 2],
+    p: [f64; 2],
+    held: [f64; 2],
+) -> Result<bool> {
+    if (0..2).any(|k| (p[k] - held[k]).abs() > 0.01 * (env[1][k] - env[0][k])) {
+        return Ok(false);
+    }
+    // The surface is not read outside its envelope: the move is measured by the same step
+    // taken inwards.
+    let inwards: [f64; 2] = std::array::from_fn(|k| 2. * held[k] - p[k]);
+    let step = distance(
+        surface.evaluate(inwards[0], inwards[1])?,
+        surface.evaluate(held[0], held[1])?,
+    );
+    Ok(step <= crate::loose_trim::JOINS[crate::loose_trim::JOINS.len() - 1])
 }
 
 /// Whether the edges of a loop join end to end in model coordinates, either way
@@ -538,7 +599,7 @@ pub fn trim_breaks(g: &ObjectGraph, fi: usize) -> Result<(String, Vec<TrimBreak>
         ensure!(seen.insert(li), "trim loop cycle");
         ensure!(loop_index < MAX_TRIM_LOOPS, "too many trim loops");
         let least = if loop_index == 0 { 2 } else { 1 };
-        let (segments, _) = loop_segments(g, fi, li, env, least, saved_chords)?;
+        let (segments, _) = loop_segments(g, fi, li, &surface, env, least, saved_chords)?;
         if !loop_closes(&surface, &segments)? {
             let mut best: Option<TrimBreak> = None;
             for reverse in [false, true] {
@@ -963,7 +1024,7 @@ pub fn merged_chord_ends(g: &ObjectGraph, fi: usize) -> Result<(String, usize, u
         ensure!(seen.insert(li), "trim loop cycle");
         ensure!(loop_index < MAX_TRIM_LOOPS, "too many trim loops");
         let least = if loop_index == 0 { 2 } else { 1 };
-        let (segments, edges) = loop_segments(g, fi, li, env, least, saved_chords)?;
+        let (segments, edges) = loop_segments(g, fi, li, &surface, env, least, saved_chords)?;
         let bound = if loop_closes(&surface, &segments)? {
             Some(STRICT_JOIN)
         } else {
@@ -1022,7 +1083,7 @@ pub fn polygon_breaks(g: &ObjectGraph, fi: usize) -> Result<(String, Vec<Polygon
         ensure!(seen.insert(li), "trim loop cycle");
         ensure!(loop_index < MAX_TRIM_LOOPS, "too many trim loops");
         let least = if loop_index == 0 { 2 } else { 1 };
-        let (segments, _) = loop_segments(g, fi, li, env, least, saved_chords)?;
+        let (segments, _) = loop_segments(g, fi, li, &surface, env, least, saved_chords)?;
         let strict = loop_closes(&surface, &segments)?;
         let bound = if strict {
             Some(STRICT_JOIN)
@@ -1347,14 +1408,15 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
     let mut plane_anchors = BTreeMap::new();
     let mut bounds = Vec::new();
     let mut keeps = Vec::new();
+    let loose = loose_trims();
     let mut next = Some(pointer(g, fi, &f.fields["m_pFirstLoop"])?.context("face loop")?);
     while let Some(li) = next {
         ensure!(seen_loops.insert(li), "trim loop cycle");
         ensure!(loops.len() < MAX_TRIM_LOOPS, "too many trim loops");
         let least = if loops.is_empty() { 2 } else { 1 };
-        let (segments, edges) = loop_segments(g, fi, li, env, least, saved_chords)?;
+        let (segments, edges) = loop_segments(g, fi, li, &surface, env, least, saved_chords)?;
         // Strict and coordinated joins stay available on the default path.
-        let (bound, keep) = if loop_closes(&surface, &segments)? {
+        let (bound, keep) = if loose || loop_closes(&surface, &segments)? {
             (STRICT_JOIN, Keeps::new())
         } else {
             let loose = if research_trim {
@@ -1448,7 +1510,13 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
             } else {
                 [1e-7; 2]
             };
-        trim_is_rectangle(&surface, &loops[0], min, max, try_joined_polygon, tolerance)?
+        let outline =
+            trim_is_rectangle(&surface, &loops[0], min, max, try_joined_polygon, tolerance);
+        if loose {
+            outline.unwrap_or(TrimOutline::General)
+        } else {
+            outline?
+        }
     } else {
         TrimOutline::General
     };
@@ -1466,11 +1534,19 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
         }
     );
     ensure!(
-        !collapsed || rectangular,
+        !collapsed || rectangular || loose,
         "unqualified collapsed ruled trim"
     );
     let polygons = if rectangular {
         Vec::new()
+    } else if loose {
+        let range = [max[0] - min[0], max[1] - min[1]];
+        let at = |p: [f64; 2]| surface.evaluate(p[0], p[1]);
+        let rings = loops
+            .iter()
+            .map(|segments| crate::loose_trim::closed_ring(&at, segments, range))
+            .collect::<Result<Vec<_>>>()?;
+        crate::loose_trim::merge_close_parameters(rings, range)?
     } else {
         loops
             .iter()
@@ -1543,7 +1619,16 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
             // A spline profile (RE-311) is cut into the equal steps its largest
             // second difference asks for, and a step around the axis takes the
             // farthest the profile reaches.
-            Curve::Hermite { .. } => {
+            Curve::Hermite { .. } | Curve::Nurbs { .. } | Curve::Helix { .. } => {
+                // Past its range such a curve stays at its end, and the face with it.
+                if !matches!(profile, Curve::Hermite { .. }) {
+                    let range = profile.range();
+                    let slack = 1e-3 * (range[1] - range[0]);
+                    ensure!(
+                        min[1] >= range[0] - slack && max[1] <= range[1] + slack,
+                        "trim outside its profile's range"
+                    );
+                }
                 let steps = profile.spline_steps(min[1], max[1], face_chord);
                 let speed = profile.speed(min[1], max[1]);
                 (
@@ -1553,6 +1638,12 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
             }
         },
         ParametricSurface::ConeSurf { half_angle, .. } => {
+            // Read loosely a cone's envelope may reach its apex or lie past it; a face on
+            // both sides would have its cells cut straight through the cone.
+            ensure!(
+                min[1] >= -1e-7 || max[1] <= 1e-7,
+                "cone face on both sides of its apex"
+            );
             // The generators are straight: only the angle needs a chord bound.
             let far = min[1].abs().max(max[1].abs());
             let along = if viewer { max[1] - min[1] } else { 1. };
@@ -1626,7 +1717,9 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
                             Curve::Ellipse { x_len, y_len, .. } => {
                                 ((r[1] - r[0]).abs() / angular(x_len.max(*y_len))).ceil()
                             }
-                            Curve::Hermite { .. } => c.spline_steps(r[0], r[1], face_chord) as f64,
+                            Curve::Hermite { .. } | Curve::Nurbs { .. } | Curve::Helix { .. } => {
+                                c.spline_steps(r[0], r[1], face_chord) as f64
+                            }
                         };
                         (chord, steps)
                     };
@@ -1659,7 +1752,9 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
                         Curve::Ellipse { x_len, y_len, .. } => {
                             ((r[1] - r[0]).abs() / angular(x_len.max(*y_len))).ceil()
                         }
-                        Curve::Hermite { .. } => c.spline_steps(r[0], r[1], face_chord) as f64,
+                        Curve::Hermite { .. } | Curve::Nurbs { .. } | Curve::Helix { .. } => {
+                            c.spline_steps(r[0], r[1], face_chord) as f64
+                        }
                     }
                 };
                 let corner = |u: f64, v: f64| surface.evaluate(u, v);
@@ -1746,9 +1841,27 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
     let [hermite_u, hermite_v] = surface
         .hermite_knots([min, max], hermite_chord)?
         .unwrap_or_default();
-    let trim_u: Vec<f64> = trim
+    // The corners of the profiles, in the surface's parameters.
+    let (corners_u, corners_v): (Vec<f64>, Vec<f64>) = match &surface {
+        ParametricSurface::SurfRev { profile, .. } => (Vec::new(), profile.corners()),
+        ParametricSurface::RuledSurf {
+            profile1, profile2, ..
+        } => {
+            let along = |c: &Curve| {
+                let [lo, hi] = c.range();
+                c.corners().into_iter().map(move |t| (t - lo) / (hi - lo))
+            };
+            (along(profile1).chain(along(profile2)).collect(), Vec::new())
+        }
+        _ => Default::default(),
+    };
+    let inside = |k: usize| move |t: &f64| *t > min[k] && *t < max[k];
+    // A loose trim's points are its rings', merged; the saved ones would cut slivers.
+    let saved: &[[f64; 2]] = if loose && !rectangular { &[] } else { &trim };
+    let trim_u: Vec<f64> = saved
         .iter()
         .map(|p| p[0])
+        .chain(corners_u.into_iter().filter(inside(0)))
         .chain(
             // Every polygon's, since the strict path merges joins too (#2085 candidate);
             // a point not merged is a segment's own, already in `trim`.
@@ -1779,6 +1892,7 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
     }
     .into_iter()
     .chain(hermite_v.iter().copied())
+    .chain(corners_v.into_iter().filter(inside(1)))
     .collect();
     Ok(FaceGrid {
         u: axis(0, du, &trim_u)?,
@@ -2117,6 +2231,9 @@ fn keep_triangle(p: [f64; 3], q: [f64; 3], r: [f64; 3]) -> Option<bool> {
 /// How close (in parameter units) a trim point must be to a knot, and two parameters
 /// to be one.
 const KNOT_TOLERANCE: f64 = 1e-9;
+/// How far, as a share of it, the cells of a loose trim may be from the area its rings
+/// enclose: edges that cross by a hair lose the sliver between them.
+const LOOSE_AREA: f64 = 0.01;
 /// Work a hostile file can ask of `trimmed_cells`: strips times trim segments.
 const STRIP_BUDGET: usize = 20_000_000;
 /// The knots of `v` the trapezoids of `trimmed_cells` may scan in all: each trapezoid
@@ -2396,6 +2513,7 @@ fn trimmed_cells_on(
     };
     let mut covered = 0.0;
     let mut cut_work = 0usize;
+    let loose = loose_trims();
     for w in u_knots.windows(2) {
         let (left, right) = (w[0], w[1]);
         // Every point is a knot, so a segment that meets the strip crosses all of it.
@@ -2416,6 +2534,14 @@ fn trimmed_cells_on(
         {
             active.retain(|s| s.u0 <= middle && middle < s.u1);
         }
+        // Whether a segment crosses the strip is then exact, and closed rings always
+        // cross it an even number of times.
+        if loose {
+            active = segments
+                .iter()
+                .filter(|s| s.u0 <= middle && middle < s.u1)
+                .collect();
+        }
         active.sort_by(|a, b| a.at(middle).total_cmp(&b.at(middle)));
         ensure!(
             active.len().is_multiple_of(2),
@@ -2423,8 +2549,15 @@ fn trimmed_cells_on(
         );
         let mut previous_top = (f64::NEG_INFINITY, f64::NEG_INFINITY);
         for pair in active.chunks_exact(2) {
-            let (low_left, low_right) = (pair[0].at(left), pair[0].at(right));
-            let (high_left, high_right) = (pair[1].at(left), pair[1].at(right));
+            let (mut low_left, mut low_right) = (pair[0].at(left), pair[0].at(right));
+            let (mut high_left, mut high_right) = (pair[1].at(left), pair[1].at(right));
+            if loose {
+                // Two edges that cross by a hair inside the strip: the sliver is dropped.
+                low_left = low_left.max(previous_top.0);
+                low_right = low_right.max(previous_top.1);
+                high_left = high_left.max(low_left);
+                high_right = high_right.max(low_right);
+            }
             ensure!(
                 high_left >= low_left - KNOT_TOLERANCE
                     && high_right >= low_right - KNOT_TOLERANCE
@@ -2501,8 +2634,9 @@ fn trimmed_cells_on(
             }
         }
     }
+    let slack = if loose { LOOSE_AREA } else { 1e-9 };
     ensure!(
-        !triangles.is_empty() && (covered - enclosed).abs() <= 1e-9 * enclosed.abs().max(1e-9),
+        !triangles.is_empty() && (covered - enclosed).abs() <= slack * enclosed.abs().max(1e-9),
         "the trim loops cross each other or themselves"
     );
     Ok((points, triangles, tags))
@@ -2645,15 +2779,17 @@ fn tessellate_trimmed(
         "shared plane anchor misses mesh vertex"
     );
     let winding = surface.orientation() == orient;
+    let loose = loose_trims();
     // The cells' triangles on `vertices`, or `None` where one is a needle.
     let triangulate = |vertices: &[[f64; 3]]| -> Option<Vec<[u32; 3]>> {
         let mut triangles = Vec::with_capacity(cells.len());
         for &[a, b, c] in &cells {
-            if keep_triangle(
+            let kept = keep_triangle(
                 vertices[a as usize],
                 vertices[b as usize],
                 vertices[c as usize],
-            )? {
+            );
+            if kept.or(loose.then_some(false))? {
                 triangles.push(if winding { [a, b, c] } else { [a, c, b] });
             }
         }
@@ -2702,6 +2838,35 @@ mod tests {
         profile_reach, trim_steps, trimmed_cells,
     };
     use crate::native_parametric_surface::{Curve, ParametricSurface};
+
+    // An envelope half a turn from the face's samples would draw a part of it for the
+    // whole; one a rounding short of them would not.
+    #[test]
+    fn a_sample_far_out_of_the_envelope_is_not_brought_in() {
+        let env = [[0., 0.], [std::f64::consts::PI, 1.]];
+        let cylinder = ParametricSurface::SurfRev {
+            center: [0.; 3],
+            x: [1., 0., 0.],
+            y: [0., 1., 0.],
+            z: [0., 0., 1.],
+            envelope: env,
+            orient: true,
+            profile: Curve::Line {
+                origin: [1., 0., 0.],
+                direction: [0., 0., 1.],
+                range: [0., 1.],
+            },
+        };
+        let brought = |p: [f64; 2]| {
+            let held = std::array::from_fn(|k| p[k].clamp(env[0][k], env[1][k]));
+            super::brought_in_unseen(&cylinder, env, p, held).unwrap()
+        };
+        assert!(brought([std::f64::consts::PI + 5e-4, 0.5]));
+        assert!(!brought([std::f64::consts::PI + 5e-3, 0.5]));
+        assert!(!brought([1.5 * std::f64::consts::PI, 0.5]));
+        // Whole turns away, the same point in space, is another side of the seam.
+        assert!(!brought([std::f64::consts::TAU, 0.5]));
+    }
 
     // How a trimmed face's cutting can run away: many trapezoids each scanning every knot
     // of v, though no knot lies inside any of them and no triangle is made; the count of

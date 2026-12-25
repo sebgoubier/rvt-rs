@@ -236,6 +236,9 @@ pub(crate) fn select_solids<'a>(
     walk.any_scale = true;
     walk.run()
 }
+/// The largest scale of an instance the viewer draws: its symbol is meshed at its own size,
+/// and the mesh's tolerances grow with it.
+const LARGEST_DRAWN_SCALE: f64 = 4.;
 type EdgeIndex = HashMap<(usize, usize, u64), Option<usize>>;
 fn edge_index(graph: &ObjectGraph) -> EdgeIndex {
     let mut index = HashMap::new();
@@ -627,8 +630,14 @@ impl Walker<'_, '_> {
             }
             "GInstance" => {
                 let has_scale = obj.fields["m_bHasScale"].as_bool();
+                // The scale is in the instance's own matrix, which holds nothing else to
+                // say it (`unscaled_instance`): the viewer draws the instance with it.
+                let by_matrix = has_scale == Some(true)
+                    && crate::native_parametric_mesh::on_viewer_route()
+                    && self.moderate_scale(index, obj);
                 if has_scale != Some(false)
                     && !self.any_scale
+                    && !by_matrix
                     && !(self.pre2023
                         && has_scale == Some(true)
                         && self.unscaled_legacy_instance(index, obj))
@@ -868,6 +877,15 @@ impl Walker<'_, '_> {
         }
     }
 
+    /// Whether the matrix of a flagged `GInstance` lengthens no axis more than
+    /// [`LARGEST_DRAWN_SCALE`] times.
+    fn moderate_scale(&self, index: usize, obj: &crate::native_parameters::GraphObject) -> bool {
+        self.target(index, &obj.fields["m_instanceInfo"])
+            .and_then(|info| read_transform(&self.graph.objects[info].fields["m_Trf"]))
+            .is_ok_and(|m| {
+                (0..3).all(|k| m[0][k].hypot(m[1][k]).hypot(m[2][k]) <= LARGEST_DRAWN_SCALE)
+            })
+    }
     /// Whether a `GInstance` whose `m_bHasScale` is set names an
     /// `InstanceInfo` of the older schema (no `m_GRepId`, the three fields
     /// `default_representation` accepts) whose 3x3 matrix is a rotation, the

@@ -118,6 +118,17 @@ pub const SAVED_GRAPHICS_FIELDS: &[&str] = &[
 const SAVED_RENDERED_ASSET_FIELDS: &[&str] = &["m_eAssetType", "m_oAsset", "m_pEdges", "m_sName"];
 /// The style of a site family's model lines (#2424), added on that route alone.
 const SITE_LINE_FIELDS: &[&str] = &["m_categoryId"];
+/// The curves only the viewer's route reads (`nurbs_curve`), added on that route alone.
+const VIEWER_CURVE_FIELDS: &[&str] = &[
+    "m_Degree",
+    "m_Knots",
+    "m_Point",
+    "m_basePnt",
+    "m_ctrlPoints",
+    "m_pitchOver2PI",
+    "m_w",
+    "m_xyz",
+];
 
 fn saved_graphics_fields(_class: &str) -> Option<&'static [&'static str]> {
     Some(SAVED_GRAPHICS_FIELDS)
@@ -146,7 +157,42 @@ fn site_line_graphics_fields(_class: &str) -> Option<&'static [&'static str]> {
     }))
 }
 
-fn graphics_fields(rendered_assets: bool, site_lines: bool) -> native_document::GraphFields {
+fn viewer_graphics_fields(_class: &str) -> Option<&'static [&'static str]> {
+    static FIELDS: std::sync::OnceLock<Vec<&str>> = std::sync::OnceLock::new();
+    Some(FIELDS.get_or_init(|| {
+        SAVED_GRAPHICS_FIELDS
+            .iter()
+            .chain(VIEWER_CURVE_FIELDS)
+            .copied()
+            .collect()
+    }))
+}
+
+fn viewer_asset_graphics_fields(_class: &str) -> Option<&'static [&'static str]> {
+    static FIELDS: std::sync::OnceLock<Vec<&str>> = std::sync::OnceLock::new();
+    Some(FIELDS.get_or_init(|| {
+        SAVED_GRAPHICS_FIELDS
+            .iter()
+            .chain(SAVED_RENDERED_ASSET_FIELDS)
+            .chain(SITE_LINE_FIELDS)
+            .chain(VIEWER_CURVE_FIELDS)
+            .copied()
+            .collect()
+    }))
+}
+
+fn graphics_fields(
+    rendered_assets: bool,
+    site_lines: bool,
+    viewer: bool,
+) -> native_document::GraphFields {
+    if viewer {
+        return if rendered_assets || site_lines {
+            viewer_asset_graphics_fields
+        } else {
+            viewer_graphics_fields
+        };
+    }
     match (rendered_assets, site_lines) {
         (_, true) => site_line_graphics_fields,
         (true, false) => rendered_asset_graphics_fields,
@@ -551,7 +597,7 @@ pub(crate) fn graphics_of(
     // No ids would select every record.
     ensure!(!elements.is_empty(), "no elements to read the graphics of");
     let fields: native_document::GraphFields = if whole {
-        graphics_fields(false, false)
+        graphics_fields(false, false, false)
     } else {
         |_| Some(SOLID_FIELDS)
     };
@@ -584,7 +630,7 @@ fn extract_impl(
     opts.channels = BTreeSet::from([103]);
     // Each element's `source` below carries its record's body digest.
     opts.record_extras = true;
-    opts.graph_fields = Some(graphics_fields(false, false));
+    opts.graph_fields = Some(graphics_fields(false, false, false));
     let Graphics {
         records,
         roots,
@@ -887,7 +933,11 @@ pub(crate) fn extract_in_batches_with_recovery(
     opts.channels = BTreeSet::from([103]);
     opts.record_extras = true;
     let site_lines = pass.site_marking_ids.is_some_and(|ids| !ids.is_empty());
-    opts.graph_fields = Some(graphics_fields(pass.rendered_assets, site_lines));
+    opts.graph_fields = Some(graphics_fields(
+        pass.rendered_assets,
+        site_lines,
+        pass.viewer_faces,
+    ));
     // The pass walks the partitions once for each batch it reads. It inflates
     // them as it walks and the handle keeps no copy of them, which at this
     // stage was 36% to 43% of the largest files' peak resident memory (#1694).

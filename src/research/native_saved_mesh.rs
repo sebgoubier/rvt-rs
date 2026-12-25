@@ -119,7 +119,7 @@ impl<'a> PointerIndex<'a> {
 pub fn pointer(g: &ObjectGraph, source: usize, v: &Fv) -> Result<Option<usize>> {
     PointerIndex::new(g).resolve(source, v)
 }
-fn point<const N: usize>(v: &Fv) -> Result<[f64; N]> {
+pub(crate) fn point<const N: usize>(v: &Fv) -> Result<[f64; N]> {
     let a = v.as_array().context("point array")?;
     ensure!(a.len() == N, "point dimension");
     let mut p = [0.; N];
@@ -191,6 +191,29 @@ pub fn normals_follow_winding(
                 && crate::vector_math::dot(winding, *stored) / (winding_length * stored_length)
                     >= limit
         })
+}
+/// The winding's normal of `facet`, twice its area long; `None` where it has no area.
+fn facet_normal(points: &[[f64; 3]], facet: &[u32; 3]) -> Option<[f64; 3]> {
+    use crate::vector_math::{cross, dot, sub};
+    let [a, b, c] = facet.map(|i| points.get(i as usize).copied());
+    let (a, b, c) = (a?, b?, c?);
+    let normal = cross(sub(b, a), sub(c, a));
+    (dot(normal, normal).sqrt() > 1e-10).then_some(normal)
+}
+/// Whether `normals` holds one normal per facet and none points to its facet's back,
+/// whatever the angle between the two: on a facet of a tenth of a millimetre the points'
+/// rounding turns the winding's normal by up to 10 degrees. Facets with no area say
+/// nothing, and a mesh of those alone is refused.
+fn normals_face_the_front(points: &[[f64; 3]], facets: &[[u32; 3]], normals: &[[f64; 3]]) -> bool {
+    let mut any = false;
+    facets.len() == normals.len()
+        && facets.iter().zip(normals).all(|(facet, stored)| {
+            facet_normal(points, facet).is_none_or(|winding| {
+                any = true;
+                crate::vector_math::dot(winding, *stored) > 0.
+            })
+        })
+        && any
 }
 fn close(a: [f64; 2], b: [f64; 2]) -> bool {
     (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-7
@@ -291,6 +314,12 @@ fn retain_boundary_points_within(
         // cap, its two samples 1e-12 ft apart) leaves the copy out of every
         // triangle: the point is there already, through its twin.
         if split.is_none() && (0..points.len()).any(|j| j != pi && used[j] && close(points[j], p)) {
+            used[pi] = true;
+            continue;
+        }
+        // Read loosely, a sample a hair off its neighbours' line is passed over: the
+        // outline runs straight by it.
+        if split.is_none() && crate::native_parametric_mesh::loose_trims() {
             used[pi] = true;
             continue;
         }
@@ -1954,6 +1983,12 @@ fn ring_segments_recorded(
         }
         pts.push(point::<2>(&endpoints[1]["uv"][side])?);
         pts = match refine {
+            // Read loosely, a plane keeps its own saved samples of an edge its curved
+            // neighbour cannot refine, rather than be refused for that neighbour.
+            EdgeSide::Plane if crate::native_parametric_mesh::loose_trims() => {
+                refined_plane_edge(g, index, face, cur, side, pts.clone(), limit - held)
+                    .unwrap_or(pts)
+            }
             EdgeSide::Plane => refined_plane_edge(g, index, face, cur, side, pts, limit - held)?,
             EdgeSide::Cylinder => {
                 match refined_curved_edge(g, index, face, cur, side, &pts, limit - held) {
@@ -2021,12 +2056,20 @@ fn joined_ring_keeping(
     if output.is_none() {
         // A surface whose steps cannot be measured keeps the strict join's refusal.
         if let Ok(length) = length() {
-            if segments
-                .iter()
-                .all(|s| length(s[0], s[s.len() - 1]) >= ring_touching())
-            {
-                output = joined_within(&segments, Some(&*length), keeps);
-            }
+            // Read loosely, the smallest bound that closes the ring: an edge shorter
+            // than the widest does not then keep a hair's gap open.
+            let bounds: &[f64] = if crate::native_parametric_mesh::loose_trims() {
+                &[1e-5, 1e-4, 5e-4, 1e-3]
+            } else {
+                &[ring_touching()]
+            };
+            output = bounds.iter().find_map(|&touching| {
+                segments
+                    .iter()
+                    .all(|s| length(s[0], s[s.len() - 1]) >= touching)
+                    .then(|| joined_within(&segments, Some((&*length, touching)), keeps))
+                    .flatten()
+            });
         }
     }
     let mut out = output.context("disconnected UV boundary")?;
@@ -2058,8 +2101,9 @@ fn ring_touching() -> f64 {
         RING_TOUCHING
     }
 }
-/// How a gap's step along the surface is measured, where the ring joins touching ends.
-type Loose<'a> = Option<&'a dyn Fn([f64; 2], [f64; 2]) -> f64>;
+/// How a gap's step along the surface is measured, where the ring joins touching ends, and
+/// the bound under which two ends touch ([`ring_touching`]).
+type Loose<'a> = Option<(&'a dyn Fn([f64; 2], [f64; 2]) -> f64, f64)>;
 /// The ring `segments` make, each edge joined at its end within 1e-7 of the ring's last
 /// point in the parameters ([`close`]). With `loose`, an edge whose nearer end's step
 /// along the surface is under [`RING_TOUCHING`] joins too, that end taken as the ring's
@@ -2083,12 +2127,11 @@ fn joined_within(
                 out.extend_from_slice(&s[1..])
             } else if close(last, tail) {
                 out.extend(s.iter().rev().skip(1).copied())
-            } else if let Some(length) = loose {
+            } else if let Some((length, touching)) = loose {
                 let (head_step, tail_step) = (length(last, s[0]), length(last, tail));
                 let (near, far) = (head_step.min(tail_step), head_step.max(tail_step));
                 // With no coordinated join this is the touching join's own test, unchanged.
                 let keep = keeps.get(&k).copied();
-                let touching = ring_touching();
                 let joins = if near < touching {
                     far >= touching
                 } else {
@@ -2123,12 +2166,12 @@ fn joined_within(
             out.pop();
             return Some(out);
         }
-        if loose.is_some_and(|length| length(last, first) < ring_touching()) {
+        if loose.is_some_and(|(length, touching)| length(last, first) < touching) {
             out.pop();
             return Some(out);
         }
         // The closing gap: P is the ring's last point and Q its first.
-        if let (Some(length), Some(keep)) = (loose, keeps.get(&0)) {
+        if let (Some((length, _)), Some(keep)) = (loose, keeps.get(&0)) {
             let d = length(last, first);
             if (RING_TOUCHING..COORDINATED_LIMIT).contains(&d) {
                 match keep {
@@ -2695,9 +2738,11 @@ fn plane_regions_tile(
         let mut rings = Vec::new();
         loop {
             ensure!(seen.insert(li), "loop-list cycle");
-            let ring = ring_impl(g, index, face, li, EdgeSide::Cylinder, left)?;
-            left = left.saturating_sub(ring.len());
-            rings.push(ring);
+            let ring = ring_impl(g, index, face, li, EdgeSide::Cylinder, left);
+            if let Some(ring) = without_empty_hole(ring, !rings.is_empty())? {
+                left = left.saturating_sub(ring.len());
+                rings.push(ring);
+            }
             match index.resolve(li, &g.objects[li].fields["m_nextLoop"])? {
                 Some(next) => li = next,
                 None => break,
@@ -2922,6 +2967,25 @@ fn face_parts_indexed(
     )?]))
 }
 
+/// `ring`, or nothing for one with no area read loosely ([`crate::loose_trim`]) after the
+/// face's first: a hole closed to a slit is left out, where its refusal would leave out the
+/// whole face as one with no area.
+fn without_empty_hole(
+    ring: Result<Vec<[f64; 2]>>,
+    after_first: bool,
+) -> Result<Option<Vec<[f64; 2]>>> {
+    match ring {
+        Err(error)
+            if after_first
+                && crate::native_parametric_mesh::loose_trims()
+                && error.to_string() == "degenerate boundary" =>
+        {
+            Ok(None)
+        }
+        ring => ring.map(Some),
+    }
+}
+
 /// The mesh of the plane face `fi` from its first loop `li`, on its own plane's
 /// basis, wound as `orient` says and facing `normal`, with its own tag and render
 /// style. Its points are added to `points` and its work to `work`, those of the
@@ -2961,9 +3025,11 @@ fn plane_face_mesh(
             li,
             EdgeSide::Plane,
             PLANAR_FACE_POINT_BUDGET.saturating_sub(*points),
-        )?;
-        *points = planar_points_with(*points, ring.len()).context(PLANAR_BUDGET_EXCEEDED)?;
-        loops.push(ring);
+        );
+        if let Some(ring) = without_empty_hole(ring, !loops.is_empty())? {
+            *points = planar_points_with(*points, ring.len()).context(PLANAR_BUDGET_EXCEEDED)?;
+            loops.push(ring);
+        }
         match index.resolve(li, &g.objects[li].fields["m_nextLoop"])? {
             Some(next) => li = next,
             None => break,
@@ -3316,7 +3382,7 @@ fn plane_mesh(
             triangles.push([base + t[0], base + t[1], base + t[2]])
         }
         ensure!(
-            (sum - expected).abs() <= 1e-7 * expected.max(1.),
+            (sum - expected).abs() <= planar_area_slack(expected, &pts, &holes),
             "{AREA_MISMATCH}: {sum} vs {expected}"
         );
         for uv in pts {
@@ -3329,6 +3395,37 @@ fn plane_mesh(
         bail!("no bounded triangles")
     }
     Ok((vertices, triangles))
+}
+
+/// How far the triangles of a plane's outline of area `expected`, its rings `points` from
+/// one start in `holes` to the next, may be from it: a rounding. For a face read loosely
+/// ([`crate::loose_trim`]), whose outline may cross itself by a hair, that hair along the
+/// rings, at most one percent and half the smallest hole, which is not to be filled; and
+/// never less than 1e-4 square feet (9 mm²): a ring of a few square millimetres is all hair.
+fn planar_area_slack(expected: f64, points: &[[f64; 2]], holes: &[u32]) -> f64 {
+    if !crate::native_parametric_mesh::loose_trims() {
+        return 1e-7 * expected.max(1.);
+    }
+    let starts: Vec<usize> = std::iter::once(0)
+        .chain(holes.iter().map(|&h| h as usize))
+        .chain([points.len()])
+        .collect();
+    let mut length = 0.;
+    let mut slack = 0.01 * expected;
+    for (i, ends) in starts.windows(2).enumerate() {
+        let ring = &points[ends[0]..ends[1]];
+        length += (0..ring.len())
+            .map(|k| {
+                let (a, b) = (ring[k], ring[(k + 1) % ring.len()]);
+                (a[0] - b[0]).hypot(a[1] - b[1])
+            })
+            .sum::<f64>();
+        if i > 0 {
+            slack = slack.min(0.5 * area(ring).abs());
+        }
+    }
+    let hair = crate::loose_trim::JOINS[crate::loose_trim::JOINS.len() - 1];
+    slack.min(hair * length).max(1e-4)
 }
 
 /// The rings of `loops` with each that visits a vertex twice split there into the rings
@@ -4643,6 +4740,9 @@ pub(crate) fn graphics_impl<'a>(
                         parts = crate::native_parametric_mesh::or_at_export_density(parts, || {
                             face_parts_indexed(g, index, fi, HermiteFaces::Bounded, viewer)
                         });
+                        parts = crate::native_parametric_mesh::or_loosely(parts, || {
+                            face_parts_indexed(g, index, fi, HermiteFaces::Bounded, viewer)
+                        });
                     }
                     #[cfg(feature = "unstable-research")]
                     if recover_planar_corner
@@ -4745,7 +4845,9 @@ pub(crate) fn graphics_impl<'a>(
                         || (pre2023 && topology_class == "FacetedTopology9")
                         || ((selected.rendered_asset_mesh
                             || crate::native_parametric_mesh::on_viewer_route())
-                            && topology_class == "FacetedTopology8"),
+                            && topology_class == "FacetedTopology8")
+                        || (crate::native_parametric_mesh::on_viewer_route()
+                            && topology_class == "FacetedTopology45"),
                     "unsupported faceted topology"
                 );
                 let f = &topology.fields;
@@ -4755,7 +4857,7 @@ pub(crate) fn graphics_impl<'a>(
                     .iter()
                     .map(point::<3>)
                     .collect::<Result<Vec<_>>>()?;
-                let normals = f["m_normalsArr"]
+                let mut normals = f["m_normalsArr"]
                     .as_array()
                     .context("mesh normals")?
                     .iter()
@@ -4764,12 +4866,12 @@ pub(crate) fn graphics_impl<'a>(
                 ensure!(
                     matches!(
                         (topology_class, f["m_normalsFlag"].as_u64()),
-                        ("FacetedTopology0", Some(0))
+                        ("FacetedTopology0" | "FacetedTopology45", Some(0))
                             | ("FacetedTopology9" | "FacetedTopology8", Some(2))
                     ),
                     "unsupported normal binding"
                 );
-                let triangles = f["m_facetsArr"]
+                let mut triangles = f["m_facetsArr"]
                     .as_array()
                     .context("mesh facets")?
                     .iter()
@@ -4786,19 +4888,27 @@ pub(crate) fn graphics_impl<'a>(
                     .collect::<Result<Vec<_>>>()?;
                 // A terrain surface (`SiteSurface`) stores one normal per point
                 // under binding 0, on its top and on its skirt alike.
+                // A generic model's mesh of class `FacetedTopology45` does the same.
                 // Smoothed over a steep cut they can point to a facet's back: the
                 // facets are then drawn with their own winding's normals.
                 let per_vertex = crate::native_parametric_mesh::on_viewer_route()
-                    && topology_class == "FacetedTopology0"
+                    && matches!(topology_class, "FacetedTopology0" | "FacetedTopology45")
                     && normals.len() != triangles.len()
                     && normals.len() == vertices.len();
                 let vertex_normals =
                     per_vertex && vertex_normals_follow_winding(&vertices, &triangles, &normals);
                 if matches!(topology_class, "FacetedTopology9" | "FacetedTopology8") {
-                    ensure!(
-                        normals_follow_winding(&vertices, &triangles, &normals),
-                        "stored normals do not follow the winding"
-                    );
+                    if !normals_follow_winding(&vertices, &triangles, &normals) {
+                        // Off by rounding on its smallest facets: the viewer draws the
+                        // mesh with its winding's own normals.
+                        ensure!(
+                            crate::native_parametric_mesh::on_viewer_route()
+                                && normals_face_the_front(&vertices, &triangles, &normals),
+                            "stored normals do not follow the winding"
+                        );
+                        triangles.retain(|t| facet_normal(&vertices, t).is_some());
+                        normals.clear();
+                    }
                 } else {
                     ensure!(
                         normals.is_empty() || normals.len() == triangles.len() || per_vertex,
@@ -6224,6 +6334,83 @@ mod tests {
         );
     }
 
+    // The normal of a facet of a tenth of a millimetre is off its winding by its points'
+    // rounding: the viewer draws the mesh, with the winding's own normals.
+    #[test]
+    fn faceted_topology8_with_a_rounded_normal_is_drawn() {
+        let tilted = 5f64.to_radians();
+        let graph = one_facet_mesh(
+            "FacetedTopology8",
+            2,
+            serde_json::json!([[tilted.sin(), 0.0, tilted.cos()]]),
+        );
+        let meshes = decode(&graph);
+        assert!(meshes.diagnostics.is_empty(), "{:?}", meshes.diagnostics);
+        assert_eq!(meshes.primitives[0].normals[0], [0.0, 0.0, 1.0]);
+        assert!(decode_on(&graph, false).primitives.is_empty());
+    }
+
+    /// The mesh of [`one_facet_mesh`] in an instance whose scale flag is set, its matrix
+    /// `rows`.
+    fn scaled_instance(rows: [[f64; 3]; 3]) -> crate::native_parameters::ObjectGraph {
+        use crate::graph_value::Fv;
+        use serde_json::json;
+        let mut graph = one_facet_mesh("FacetedTopology0", 0, json!([[0., 0., 1.]]));
+        let pointer = |offset: u64, token: u64| json!({"offset": offset, "pointer_token": token, "class_tag": token});
+        graph.objects[0].class_name = "GInstance".into();
+        graph.objects[0].fields = Fv::from_value(&json!({
+            "m_GInfo": {"m_flags": 0}, "m_bHasScale": true, "m_resolveSymInView": false,
+            "m_forbiddenTarget": {"m_targets": 0},
+            "m_instanceInfo": pointer(30, 4), "m_oEmbeddedSymbolGRep": pointer(10, 2),
+        }));
+        let mut info = graph.objects[2].clone();
+        (info.class_name, info.token, info.class_tag) = ("InstanceInfo".into(), 4, 4);
+        info.fields = Fv::from_value(&json!({
+            "m_Trf": {"m_3x3": rows, "m_or": [0., 0., 5.]}, "m_GRepId": 0,
+        }));
+        graph.objects.push(info);
+        let mut edge = graph.edges[0].clone();
+        (edge.pointer_offset, edge.pointer_token) = (30, 4);
+        (edge.target_object_index, edge.target_class_tag) = (3, 4);
+        graph.edges.push(edge);
+        graph
+    }
+
+    // The scale of a flagged instance is in its matrix: the viewer draws the symbol with
+    // it, the normals facing out, mirrored or not; the export refuses the instance.
+    #[test]
+    fn a_scaled_instance_is_drawn_by_the_viewer_at_its_size() {
+        for mirror in [1., -1.] {
+            let graph = scaled_instance([[2. * mirror, 0., 0.], [0., 3., 0.], [0., 0., 0.5]]);
+            let meshes = decode(&graph);
+            assert!(meshes.diagnostics.is_empty(), "{:?}", meshes.diagnostics);
+            let p = &meshes.primitives[0];
+            let high = |k: usize| p.vertices.iter().map(|v| v[k].abs()).fold(0., f64::max);
+            assert_eq!([high(0), high(1), high(2)], [2., 3., 5.]);
+            assert!(p.normals.iter().all(|n| (n[2] - 1.).abs() < 1e-12));
+            let [a, b, c] = p.triangles[0].map(|i| p.vertices[i as usize]);
+            let up = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+            assert!(up > 0., "wound against its normal");
+            assert!(decode_on(&graph, false).primitives.is_empty());
+        }
+        // A symbol drawn far larger than it is meshed would show its coarse cuts.
+        let large = scaled_instance([[304.8, 0., 0.], [0., 304.8, 0.], [0., 0., 304.8]]);
+        assert!(decode(&large).primitives.is_empty());
+    }
+
+    #[test]
+    fn normals_face_the_front_whatever_a_facet_with_no_area_says() {
+        let points = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [2., 0., 0.]];
+        let (up, down) = ([0., 0., 1.], [0., 0., -1.]);
+        let front = |facets: &[[u32; 3]], normals: &[[f64; 3]]| {
+            super::normals_face_the_front(&points, facets, normals)
+        };
+        assert!(front(&[[0, 1, 2], [0, 1, 3]], &[up, down]));
+        assert!(!front(&[[0, 1, 2], [0, 1, 2]], &[up, down]));
+        assert!(!front(&[[0, 1, 3]], &[up]));
+        assert!(!front(&[[0, 1, 2]], &[]));
+    }
+
     #[test]
     fn faceted_topology8_off_binding_2_and_9_after_2022_stay_refused() {
         let unbound = decode(&one_facet_mesh(
@@ -6551,29 +6738,30 @@ mod tests {
     }
 
     #[test]
-    fn hermite_option_keeps_strict_joins() {
+    fn hermite_option_closes_a_gap_no_screen_shows() {
         if research_environment() {
             eprintln!("skipping: a research switch is set");
             return;
         }
         // The switch reads Hermite faces, not the research recovery.
         assert!(!super::hermite_recovery_enabled());
-        // A side that resumes 5e-7 past where the last stopped closes only under
-        // the relaxed joins of `RVT_2085_HERMITE_RECOVERY` (the generated graph of
-        // `saved_hermite_recovery`): with the viewer's switch it stays refused,
-        // by the trim, not as an unsupported surface.
-        let meshes = decode_hermite(&hermite_face_graph(5e-7, 0.), true);
-        assert!(meshes.primitives.is_empty(), "{:?}", meshes.diagnostics);
-        assert!(
-            !meshes
-                .diagnostics
-                .iter()
-                .any(|d| d.contains("unsupported surface")
-                    || d.contains("outside the coordinated repair scope")),
-            "{:?}",
-            meshes.diagnostics
-        );
-        assert!(!meshes.diagnostics.is_empty());
+        // A side that resumes 5e-7 past where the last stopped is refused by the exact
+        // reader, by the trim and not as an unsupported surface; the viewer then closes
+        // it read loosely, up to 0.3 mm (`loose_trim`).
+        for gap in [5e-7, 9e-4] {
+            let graph = hermite_face_graph(gap, 0.);
+            let exact = crate::native_parametric_mesh::with_viewer_route(true, || {
+                crate::native_parametric_mesh::face(&graph, 1).map(|_| ())
+            });
+            assert!(exact.unwrap_err().to_string().contains("trim"));
+            let meshes = decode_hermite(&graph, true);
+            assert!(meshes.diagnostics.is_empty(), "{:?}", meshes.diagnostics);
+            assert_eq!(meshes.primitives.len(), 1);
+        }
+        // A piece of edge that is missing keeps the face refused.
+        let meshes = decode_hermite(&hermite_face_graph(0.05, 0.), true);
+        assert!(meshes.primitives.is_empty());
+        assert_eq!(meshes.failed_faces, 1);
     }
 
     // A planar face of a generated graph: its loops, each the edges of one ring as
@@ -7124,14 +7312,6 @@ mod tests {
         graph_of(json!({"consumed_bytes": 0, "objects": objects, "edges": []}))
     }
 
-    /// One face refused with `message`, left out alone: the other kept (lot 2b).
-    fn one_face_refused(graph: &crate::native_parameters::ObjectGraph, message: &str) -> bool {
-        let meshes = decode(graph);
-        meshes.failed_faces == 1
-            && meshes.primitives.len() == 1
-            && meshes.diagnostics.iter().any(|d| d.contains(message))
-    }
-
     fn meshes_both_faces(graph: &crate::native_parameters::ObjectGraph) {
         let meshes = decode(graph);
         assert!(meshes.diagnostics.is_empty(), "{:?}", meshes.diagnostics);
@@ -7191,6 +7371,52 @@ mod tests {
         assert!(or_at_export_density(refused(), again).is_err());
     }
 
+    // A face refused at both densities is read loosely, on the viewer's route alone, and
+    // the loose reading ends with it.
+    #[test]
+    fn a_face_refused_twice_is_read_loosely() {
+        use crate::native_parametric_mesh::{
+            at_viewer_density, loose_trims, or_loosely, with_viewer_route,
+        };
+        let refused = || Err::<bool, _>(anyhow::anyhow!("first"));
+        with_viewer_route(true, || {
+            assert!(or_loosely(refused(), || Ok(loose_trims() && at_viewer_density())).unwrap());
+            assert!(!loose_trims());
+            let coarse_fails = || {
+                anyhow::ensure!(!at_viewer_density(), "again");
+                Ok(loose_trims())
+            };
+            assert!(or_loosely(refused(), coarse_fails).unwrap());
+            let twice = or_loosely(refused(), || anyhow::bail!("second"));
+            assert_eq!(twice.unwrap_err().to_string(), "first");
+            assert!(or_loosely(Ok(true), || panic!("drawn already")).unwrap());
+        });
+        assert!(or_loosely(refused(), || Ok(true)).is_err());
+    }
+
+    #[test]
+    fn a_slit_read_loosely_is_no_hole_and_a_lost_hole_is_no_hair() {
+        use crate::native_parametric_mesh::{or_loosely, with_viewer_route};
+        let empty = || Err::<Vec<[f64; 2]>, _>(anyhow::anyhow!("degenerate boundary"));
+        assert!(super::without_empty_hole(empty(), true).is_err());
+        // A slab of 100 by 100 feet with a hole of 1 by 1: exactly read, then loosely.
+        let square = |low: f64, side: f64| {
+            [[0., 0.], [1., 0.], [1., 1.], [0., 1.]].map(|p: [f64; 2]| p.map(|x| low + side * x))
+        };
+        let points = [square(0., 100.), square(50., 1.)].concat();
+        assert!(super::planar_area_slack(9999., &points, &[4]) < 0.01);
+        with_viewer_route(true, || {
+            or_loosely(Err(anyhow::anyhow!("refused")), || {
+                assert!(super::without_empty_hole(empty(), true)?.is_none());
+                assert!(super::without_empty_hole(empty(), false).is_err());
+                let slack = super::planar_area_slack(9999., &points, &[4]);
+                assert!((0.4..0.5).contains(&slack), "{slack}");
+                Ok(())
+            })
+            .unwrap();
+        });
+    }
+
     // 3e-4 ft (0.09 mm) between the plane and the cylinder's edge, as a road marking
     // of Snowdon Towers Architectural measures: within `SHARED_EDGE_TOLERANCE_FT`.
     #[test]
@@ -7198,12 +7424,23 @@ mod tests {
         meshes_both_faces(&plane_on_cylinder(3e-4, 0.));
     }
 
+    /// The plane's exact readers refuse `graph` with `message`; read loosely, the plane is
+    /// drawn from its own saved samples, which Revit's own body has there.
+    fn plane_keeps_its_samples(graph: &crate::native_parameters::ObjectGraph, message: &str) {
+        let error = crate::native_parametric_mesh::with_viewer_route(true, || {
+            super::face(graph, 1).map(|_| ())
+        });
+        assert_eq!(error.unwrap_err().to_string(), message);
+        meshes_both_faces(graph);
+        assert!(decode_on(graph, false).primitives.is_empty());
+    }
+
     #[test]
-    fn shared_curved_edge_beyond_tolerance_refused() {
-        assert!(one_face_refused(
+    fn shared_curved_edge_beyond_tolerance_keeps_the_planes_samples() {
+        plane_keeps_its_samples(
             &plane_on_cylinder(2e-3, 0.),
-            "shared curved edge leaves adjacent plane"
-        ));
+            "shared curved edge leaves adjacent plane",
+        );
     }
 
     // The two faces' samples on one plane, 3e-4 ft apart along the edge.
@@ -7213,11 +7450,11 @@ mod tests {
     }
 
     #[test]
-    fn shared_edge_samples_beyond_tolerance_refused() {
-        assert!(one_face_refused(
+    fn shared_edge_samples_beyond_tolerance_keep_the_planes() {
+        plane_keeps_its_samples(
             &plane_on_cylinder(0., 2e-3),
-            "shared edge surface samples disagree"
-        ));
+            "shared edge surface samples disagree",
+        );
     }
 
     // The washer's front as Snowdon Towers Architectural 2026 saves it: the face is
