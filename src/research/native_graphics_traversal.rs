@@ -916,11 +916,22 @@ impl Walker<'_, '_> {
         }
         let mut at = 0;
         let scaled = std::mem::take(&mut self.scaled);
-        self.result.selected.retain(|_| {
+        // As in `fail`: what is left out of components alone leaves the element whole.
+        let mut in_components = true;
+        self.result.selected.retain(|selected| {
             at += 1;
-            !scaled.iter().any(|(range, _)| range.contains(&(at - 1)))
+            let kept = !scaled.iter().any(|(range, _)| range.contains(&(at - 1)));
+            in_components &= kept || selected.component;
+            kept
         });
-        self.fail(0, "scaled instances of too many faces");
+        self.fail(
+            0,
+            if in_components {
+                VIEW_COMPONENT_DIAGNOSTIC
+            } else {
+                "scaled instances of too many faces"
+            },
+        );
     }
     /// Whether a flagged `GInstance` met under `matrix` ends with no axis lengthened more
     /// than [`LARGEST_DRAWN_SCALE`] times, the instances it is nested in counted.
@@ -1282,6 +1293,47 @@ mod tests {
             [1., 0., 0.],
             [0., 0., 1.]
         ])));
+    }
+
+    // More faces than the viewer draws of scaled instances: they alone are left out, and a
+    // crowd in a component leaves the element's own mesh whole.
+    #[test]
+    fn a_scaled_crowd_is_left_out_of_the_selection() {
+        let left = |component: bool, faces: usize| {
+            let graph: crate::native_parameters::ObjectGraph =
+                serde_json::from_value(json!({"consumed_bytes": 0, "objects": [], "edges": []}))
+                    .unwrap();
+            let mut walker = super::Walker::new(&graph, &|_| None, 3);
+            walker.result.selected = (0..5)
+                .map(|object_index| super::SelectedGraphics {
+                    object_index,
+                    source_owner_id: None,
+                    world_transform: super::IDENTITY,
+                    path: Vec::new(),
+                    hidden: false,
+                    filtered: false,
+                    rendered_asset_mesh: false,
+                    component: component && object_index > 0,
+                })
+                .collect();
+            // The first instance lies in the second.
+            walker.scaled = vec![(2..3, faces), (1..4, faces)];
+            walker.leave_out_a_scaled_crowd();
+            let kept: Vec<usize> = walker
+                .result
+                .selected
+                .iter()
+                .map(|s| s.object_index)
+                .collect();
+            let said = walker.result.diagnostics.pop().map(|d| d.message);
+            (kept, said)
+        };
+        // Counted once, not twice.
+        assert_eq!(left(false, 20_000), (vec![0, 1, 2, 3, 4], None));
+        let said = "scaled instances of too many faces";
+        assert_eq!(left(false, 20_001), (vec![0, 4], Some(said.into())));
+        let said = super::VIEW_COMPONENT_DIAGNOSTIC;
+        assert_eq!(left(true, 20_001), (vec![0, 4], Some(said.into())));
     }
 
     #[test]
