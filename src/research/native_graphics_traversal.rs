@@ -634,7 +634,7 @@ impl Walker<'_, '_> {
                 // say it (`unscaled_instance`): the viewer draws the instance with it.
                 let by_matrix = has_scale == Some(true)
                     && crate::native_parametric_mesh::on_viewer_route()
-                    && self.moderate_scale(index, obj);
+                    && self.moderate_scale(index, obj, matrix);
                 if has_scale != Some(false)
                     && !self.any_scale
                     && !by_matrix
@@ -877,11 +877,17 @@ impl Walker<'_, '_> {
         }
     }
 
-    /// Whether the matrix of a flagged `GInstance` lengthens no axis more than
-    /// [`LARGEST_DRAWN_SCALE`] times.
-    fn moderate_scale(&self, index: usize, obj: &crate::native_parameters::GraphObject) -> bool {
+    /// Whether a flagged `GInstance` met under `matrix` ends with no axis lengthened more
+    /// than [`LARGEST_DRAWN_SCALE`] times, the instances it is nested in counted.
+    fn moderate_scale(
+        &self,
+        index: usize,
+        obj: &crate::native_parameters::GraphObject,
+        matrix: GraphicsTransform,
+    ) -> bool {
         self.target(index, &obj.fields["m_instanceInfo"])
             .and_then(|info| read_transform(&self.graph.objects[info].fields["m_Trf"]))
+            .map(|own| multiply(matrix, own))
             .is_ok_and(|m| {
                 (0..3).all(|k| m[0][k].hypot(m[1][k]).hypot(m[2][k]) <= LARGEST_DRAWN_SCALE)
             })

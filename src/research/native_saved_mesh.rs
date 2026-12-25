@@ -3386,7 +3386,7 @@ fn plane_mesh(
         let covered = (sum - expected).abs() <= planar_area_slack(expected, &pts, &holes);
         if !covered
             && crate::native_parametric_mesh::loose_trims()
-            && thinner_than_a_hair(expected, &pts, &holes)
+            && thinner_than_a_hair(&pts, &holes)
         {
             // A rim 0.2 mm wide, its two circles cut at other points: their chords cross,
             // and the rim is passed over, too thin for any screen.
@@ -3429,10 +3429,28 @@ fn planar_area_slack(expected: f64, points: &[[f64; 2]], holes: &[u32]) -> f64 {
 /// The widest gap a face read loosely is closed across.
 const LOOSE_HAIR: f64 = crate::loose_trim::JOINS[crate::loose_trim::JOINS.len() - 1];
 
-/// Whether the area `expected` between the rings of `points` is, over their length, a band
-/// narrower than [`LOOSE_HAIR`].
-fn thinner_than_a_hair(expected: f64, points: &[[f64; 2]], holes: &[u32]) -> bool {
-    expected.abs() <= LOOSE_HAIR * rings_length(points, holes) / 2.
+/// Whether the first ring of `points` and its holes run side by side all along, no point of
+/// either farther from the other than twice [`LOOSE_HAIR`]: a rim that narrow, and the cut of
+/// its circles in chords. Told by the points, not by an area: two lobes wound against each
+/// other hold none.
+fn thinner_than_a_hair(points: &[[f64; 2]], holes: &[u32]) -> bool {
+    let outer = rings_from(points, holes).next();
+    let Some(outer) = outer.filter(|_| !holes.is_empty()) else {
+        return false;
+    };
+    let beside = |p: &[f64; 2], ring: &[[f64; 2]]| {
+        (0..ring.len())
+            .any(|i| segment_distance(*p, ring[i], ring[(i + 1) % ring.len()]) <= 2. * LOOSE_HAIR)
+    };
+    points.len() <= 4096
+        && rings_from(points, holes)
+            .skip(1)
+            .all(|hole| hole.iter().all(|p| beside(p, outer)))
+        && outer.iter().all(|p| {
+            rings_from(points, holes)
+                .skip(1)
+                .any(|hole| beside(p, hole))
+        })
 }
 
 /// The rings of `points`: the first, and one from each start in `holes`.
@@ -7458,6 +7476,20 @@ mod tests {
             loosely(&rim).unwrap_err().to_string(),
             "degenerate boundary"
         );
+        // A hole saved twice, or two lobes wound against each other, hold no area on paper
+        // and are no rim: still refused.
+        let square = |x: f64, side: f64| {
+            [[0., 0.], [1., 0.], [1., 1.], [0., 1.]]
+                .map(|p: [f64; 2]| [x + side * p[0], side * p[1]])
+        };
+        let half = square(0.1, 0.5f64.sqrt())
+            .map(|p| [p[0], p[1] + 0.1])
+            .to_vec();
+        let twice = [square(0., 1.).to_vec(), half.clone(), half];
+        assert!(!super::thinner_than_a_hair(&twice.concat(), &[4, 8]));
+        let eight = vec![[0., 0.], [1., 1.], [1., 0.], [0., 1.00001]];
+        let refused = loosely(&[eight]).unwrap_err().to_string();
+        assert_ne!(refused, "degenerate boundary");
         // The disc beside it is drawn alone; a rim of 6 mm is drawn whole.
         let mut disc = circle(0.1, 24);
         disc.iter_mut().for_each(|p| p[0] += 1.);

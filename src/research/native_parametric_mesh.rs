@@ -1392,7 +1392,7 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
         "face regions need subdivision"
     );
     let si = pointer(g, fi, &f.fields["m_pSurf"])?.context("face surface")?;
-    let surface = ParametricSurface::read(g, si)?;
+    let mut surface = ParametricSurface::read(g, si)?;
     let env = surface.bounds();
     let research_trim = crate::native_saved_mesh::hermite_recovery_enabled();
     // Every loop of the face, the first the outer one: [loop][edge][sample] in the
@@ -1493,6 +1493,13 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
         max[0] > min[0] && max[1] > min[1],
         "degenerate parametric domain"
     );
+    // A cone read loosely may have its apex inside its envelope, whose middle, where a
+    // normal is looked for at the apex, is then on the other nappe or the apex itself.
+    if let ParametricSurface::ConeSurf { envelope, .. } = &mut surface
+        && loose
+    {
+        (envelope[0][1], envelope[1][1]) = (min[1], max[1]);
+    }
     let outline = if loops.len() == 1 {
         let try_joined_polygon = matches!(&surface, ParametricSurface::HermiteSurf { .. })
             && bounds[0] <= 1e-6
