@@ -3308,6 +3308,7 @@ fn plane_mesh(
         .collect();
     let mut vertices = Vec::new();
     let mut triangles = Vec::new();
+    let mut thin = false;
     for (i, outer) in loops
         .iter()
         .enumerate()
@@ -3366,6 +3367,7 @@ fn plane_mesh(
         }
         let mut sum = 0.;
         let base = vertices.len() as u32;
+        let before = triangles.len();
         for t in &mut earcut_triangles {
             ensure!(
                 t.iter().all(|v| (*v as usize) < pts.len()),
@@ -3381,10 +3383,18 @@ fn plane_mesh(
             }
             triangles.push([base + t[0], base + t[1], base + t[2]])
         }
-        ensure!(
-            (sum - expected).abs() <= planar_area_slack(expected, &pts, &holes),
-            "{AREA_MISMATCH}: {sum} vs {expected}"
-        );
+        let covered = (sum - expected).abs() <= planar_area_slack(expected, &pts, &holes);
+        if !covered
+            && crate::native_parametric_mesh::loose_trims()
+            && thinner_than_a_hair(expected, &pts, &holes)
+        {
+            // A rim 0.2 mm wide, its two circles cut at other points: their chords cross,
+            // and the rim is passed over, too thin for any screen.
+            triangles.truncate(before);
+            thin = true;
+            continue;
+        }
+        ensure!(covered, "{AREA_MISMATCH}: {sum} vs {expected}");
         for uv in pts {
             vertices.push(std::array::from_fn(|k| {
                 origin[k] + uv[0] * x[k] + uv[1] * y[k]
@@ -3392,6 +3402,7 @@ fn plane_mesh(
         }
     }
     if triangles.is_empty() {
+        ensure!(!thin, "degenerate boundary");
         bail!("no bounded triangles")
     }
     Ok((vertices, triangles))
@@ -3406,26 +3417,45 @@ fn planar_area_slack(expected: f64, points: &[[f64; 2]], holes: &[u32]) -> f64 {
     if !crate::native_parametric_mesh::loose_trims() {
         return 1e-7 * expected.max(1.);
     }
-    let starts: Vec<usize> = std::iter::once(0)
-        .chain(holes.iter().map(|&h| h as usize))
-        .chain([points.len()])
-        .collect();
-    let mut length = 0.;
-    let mut slack = 0.01 * expected;
-    for (i, ends) in starts.windows(2).enumerate() {
-        let ring = &points[ends[0]..ends[1]];
-        length += (0..ring.len())
-            .map(|k| {
+    let smallest = rings_from(points, holes)
+        .skip(1)
+        .map(|ring| 0.5 * area(ring).abs())
+        .fold(0.01 * expected, f64::min);
+    smallest
+        .min(LOOSE_HAIR * rings_length(points, holes))
+        .max(1e-4)
+}
+
+/// The widest gap a face read loosely is closed across.
+const LOOSE_HAIR: f64 = crate::loose_trim::JOINS[crate::loose_trim::JOINS.len() - 1];
+
+/// Whether the area `expected` between the rings of `points` is, over their length, a band
+/// narrower than [`LOOSE_HAIR`].
+fn thinner_than_a_hair(expected: f64, points: &[[f64; 2]], holes: &[u32]) -> bool {
+    expected.abs() <= LOOSE_HAIR * rings_length(points, holes) / 2.
+}
+
+/// The rings of `points`: the first, and one from each start in `holes`.
+fn rings_from<'a>(
+    points: &'a [[f64; 2]],
+    holes: &'a [u32],
+) -> impl Iterator<Item = &'a [[f64; 2]]> {
+    (0..=holes.len()).map(move |i| {
+        let start = i.checked_sub(1).map_or(0, |h| holes[h] as usize);
+        let end = holes.get(i).map_or(points.len(), |&h| h as usize);
+        &points[start..end]
+    })
+}
+
+fn rings_length(points: &[[f64; 2]], holes: &[u32]) -> f64 {
+    rings_from(points, holes)
+        .flat_map(|ring| {
+            (0..ring.len()).map(|k| {
                 let (a, b) = (ring[k], ring[(k + 1) % ring.len()]);
                 (a[0] - b[0]).hypot(a[1] - b[1])
             })
-            .sum::<f64>();
-        if i > 0 {
-            slack = slack.min(0.5 * area(ring).abs());
-        }
-    }
-    let hair = crate::loose_trim::JOINS[crate::loose_trim::JOINS.len() - 1];
-    slack.min(hair * length).max(1e-4)
+        })
+        .sum()
 }
 
 /// The rings of `loops` with each that visits a vertex twice split there into the rings
@@ -7392,6 +7422,52 @@ mod tests {
             assert!(or_loosely(Ok(true), || panic!("drawn already")).unwrap());
         });
         assert!(or_loosely(refused(), || Ok(true)).is_err());
+    }
+
+    // A diffuser's rim: a circle of 32 points around one of 52, 0.2 mm in, whose chords
+    // cross it.
+    #[test]
+    fn a_rim_thinner_than_a_hair_is_passed_over_when_read_loosely() {
+        use crate::native_parametric_mesh::{or_loosely, with_viewer_route};
+        let circle = |radius: f64, count: usize| -> Vec<[f64; 2]> {
+            (0..count)
+                .map(|k| (k as f64 / count as f64) * std::f64::consts::TAU)
+                .map(|t| [radius * t.cos(), radius * t.sin()])
+                .collect()
+        };
+        let mesh = |rings: &[Vec<[f64; 2]>]| {
+            let (mut work, mut pairs) = (0, u64::MAX);
+            super::plane_mesh(
+                rings,
+                true,
+                [0.; 3],
+                [1., 0., 0.],
+                [0., 1., 0.],
+                &mut work,
+                &mut pairs,
+            )
+        };
+        let loosely = |rings: &[Vec<[f64; 2]>]| {
+            with_viewer_route(true, || {
+                or_loosely(Err(anyhow::anyhow!("refused")), || mesh(rings))
+            })
+        };
+        let rim = [circle(0.2707, 32), circle(0.27, 52)];
+        assert!(mesh(&rim).is_err());
+        assert_eq!(
+            loosely(&rim).unwrap_err().to_string(),
+            "degenerate boundary"
+        );
+        // The disc beside it is drawn alone; a rim of 6 mm is drawn whole.
+        let mut disc = circle(0.1, 24);
+        disc.iter_mut().for_each(|p| p[0] += 1.);
+        let [outer, inner] = rim;
+        let (_, triangles) = loosely(&[outer.clone(), inner, disc]).unwrap();
+        assert_eq!(triangles.len(), 22);
+        assert_eq!(
+            loosely(&[outer, circle(0.25, 52)]).unwrap().1.len(),
+            32 + 52
+        );
     }
 
     #[test]
