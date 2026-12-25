@@ -1961,13 +1961,52 @@ pub(crate) fn hermite_face_within(g: &ObjectGraph, fi: usize, target: usize) -> 
     hermite_face_with_chord(g, fi, target).map(|(mesh, _)| mesh)
 }
 
+/// The chord a Hermite face read loosely is first cut at: the one of a screen for its size,
+/// as every other surface of the viewer's. At [`HERMITE_CHORD`] such a face, whose trim is
+/// no rectangle, asks up to 2.4 million triangles, made to be made again coarser.
+fn loose_hermite_chord(g: &ObjectGraph, fi: usize) -> Result<f64> {
+    let surface = crate::native_saved_mesh::pointer(g, fi, &g.objects[fi].fields["m_pSurf"])?
+        .context("face surface")?;
+    let surface = ParametricSurface::read(g, surface)?;
+    let [low, high] = surface.bounds();
+    let mut box_ = [[f64::INFINITY; 3], [f64::NEG_INFINITY; 3]];
+    for i in 0..25 {
+        let part = [f64::from(i % 5) / 4., f64::from(i / 5) / 4.];
+        let [u, v] = std::array::from_fn(|k| low[k] + (high[k] - low[k]) * part[k]);
+        let p = surface.evaluate(u, v)?;
+        for k in 0..3 {
+            box_[0][k] = box_[0][k].min(p[k]);
+            box_[1][k] = box_[1][k].max(p[k]);
+        }
+    }
+    Ok(viewer_density::viewer_chord(
+        distance(box_[0], box_[1]) / 2.,
+    ))
+}
+
 /// [`hermite_face_within`], with the chord the face was kept at.
 pub(crate) fn hermite_face_with_chord(
     g: &ObjectGraph,
     fi: usize,
     target: usize,
 ) -> Result<(FaceMesh, f64)> {
-    let mut chord = HERMITE_CHORD;
+    // A face its coarser grid refuses is still tried on the finer one.
+    if loose_trims()
+        && let Ok(face) =
+            loose_hermite_chord(g, fi).and_then(|chord| hermite_face_from(g, fi, target, chord))
+    {
+        return Ok(face);
+    }
+    hermite_face_from(g, fi, target, HERMITE_CHORD)
+}
+
+/// [`hermite_face_with_chord`], its first grid cut at `chord`.
+fn hermite_face_from(
+    g: &ObjectGraph,
+    fi: usize,
+    target: usize,
+    mut chord: f64,
+) -> Result<(FaceMesh, f64)> {
     // The last grid made, with its mesh and its chord.
     let mut kept: Option<(FaceGrid, ParametricMesh, f64)> = None;
     loop {

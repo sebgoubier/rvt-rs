@@ -239,6 +239,10 @@ pub(crate) fn select_solids<'a>(
 /// The largest scale of an instance the viewer draws: its symbol is meshed at its own size,
 /// and the mesh's tolerances grow with it.
 const LARGEST_DRAWN_SCALE: f64 = 4.;
+/// The most faces of an element's scaled instances the viewer draws. Two machines saved with
+/// every bolt hold 62,733 each, 4.6 million triangles once thinned: they keep their boxes, as before
+/// scaled instances were read, and are not meshed to find it out.
+const MOST_SCALED_FACES: usize = 20_000;
 type EdgeIndex = HashMap<(usize, usize, u64), Option<usize>>;
 fn edge_index(graph: &ObjectGraph) -> EdgeIndex {
     let mut index = HashMap::new();
@@ -300,6 +304,10 @@ struct Walker<'a, 'r> {
     ancestry: Vec<(Option<u64>, usize)>,
     result: GraphicsSelection,
     visits: usize,
+    /// The faces of what is selected so far.
+    faces: usize,
+    /// What each instance drawn for the scale in its matrix selected, and its faces.
+    scaled: Vec<(std::ops::Range<usize>, usize)>,
     include_hidden: bool,
     hidden_depth: usize,
     include_filtered: bool,
@@ -335,6 +343,8 @@ impl<'a, 'r> Walker<'a, 'r> {
             ancestry: Vec::new(),
             result: GraphicsSelection::default(),
             visits: 0,
+            faces: 0,
+            scaled: Vec::new(),
             include_hidden: false,
             hidden_depth: 0,
             include_filtered: false,
@@ -354,6 +364,7 @@ impl<'a, 'r> Walker<'a, 'r> {
         } else {
             self.visit(0, IDENTITY, &mut Vec::new());
         }
+        self.leave_out_a_scaled_crowd();
         self.result
     }
 }
@@ -448,16 +459,19 @@ impl Walker<'_, '_> {
             }
         }
         match obj.class_name.as_str() {
-            "Geometry" | "GPolyMesh" => self.result.selected.push(SelectedGraphics {
-                object_index: index,
-                source_owner_id: self.source_owner_id,
-                world_transform: matrix,
-                path: path.clone(),
-                hidden: self.hidden_depth > 0,
-                filtered: self.filtered_depth > 0,
-                rendered_asset_mesh: false,
-                component: self.component_depth > 0,
-            }),
+            "Geometry" | "GPolyMesh" => {
+                self.faces += obj.fields["m_pFaces"].as_array().map_or(1, |f| f.len());
+                self.result.selected.push(SelectedGraphics {
+                    object_index: index,
+                    source_owner_id: self.source_owner_id,
+                    world_transform: matrix,
+                    path: path.clone(),
+                    hidden: self.hidden_depth > 0,
+                    filtered: self.filtered_depth > 0,
+                    rendered_asset_mesh: false,
+                    component: self.component_depth > 0,
+                });
+            }
             // A `GGTag` is a group of one `GPoint`, a point with a test point for
             // selecting it: walked as a group, its point is no surface (RE-401).
             "GElement" | "GGroup" | "GFilter" | "GGTag" => {
@@ -630,19 +644,19 @@ impl Walker<'_, '_> {
             }
             "GInstance" => {
                 let has_scale = obj.fields["m_bHasScale"].as_bool();
+                let before = (self.result.selected.len(), self.faces);
+                let accepted = has_scale == Some(false)
+                    || self.any_scale
+                    || has_scale == Some(true)
+                        && (self.pre2023 && self.unscaled_legacy_instance(index, obj)
+                            || self.unscaled_instance(index, obj));
                 // The scale is in the instance's own matrix, which holds nothing else to
                 // say it (`unscaled_instance`): the viewer draws the instance with it.
-                let by_matrix = has_scale == Some(true)
+                let by_matrix = !accepted
+                    && has_scale == Some(true)
                     && crate::native_parametric_mesh::on_viewer_route()
                     && self.moderate_scale(index, obj, matrix);
-                if has_scale != Some(false)
-                    && !self.any_scale
-                    && !by_matrix
-                    && !(self.pre2023
-                        && has_scale == Some(true)
-                        && self.unscaled_legacy_instance(index, obj))
-                    && !(has_scale == Some(true) && self.unscaled_instance(index, obj))
-                {
+                if !accepted && !by_matrix {
                     return Err("scaled instance mode is not qualified".into());
                 }
                 if obj.fields["m_resolveSymInView"].as_bool() != Some(false) {
@@ -698,6 +712,10 @@ impl Walker<'_, '_> {
                 } else {
                     let embedded = self.target(index, embedded_pointer)?;
                     self.visit(embedded, multiply(matrix, transform), path);
+                }
+                if by_matrix {
+                    self.scaled
+                        .push((before.0..self.result.selected.len(), self.faces - before.1));
                 }
             }
             // A flip control is a grip drawn in a view: an origin, a base and a
@@ -877,6 +895,33 @@ impl Walker<'_, '_> {
         }
     }
 
+    /// Leaves out what the scaled instances selected where they hold more than
+    /// [`MOST_SCALED_FACES`] together.
+    fn leave_out_a_scaled_crowd(&mut self) {
+        // One nested in another ends before it, and starts after it.
+        let outer = |(i, (range, _)): &(usize, &(std::ops::Range<usize>, usize))| {
+            !self.scaled[i + 1..]
+                .iter()
+                .any(|(later, _)| later.start <= range.start)
+        };
+        let faces: usize = self
+            .scaled
+            .iter()
+            .enumerate()
+            .filter(outer)
+            .map(|(_, (_, faces))| faces)
+            .sum();
+        if faces <= MOST_SCALED_FACES {
+            return;
+        }
+        let mut at = 0;
+        let scaled = std::mem::take(&mut self.scaled);
+        self.result.selected.retain(|_| {
+            at += 1;
+            !scaled.iter().any(|(range, _)| range.contains(&(at - 1)))
+        });
+        self.fail(0, "scaled instances of too many faces");
+    }
     /// Whether a flagged `GInstance` met under `matrix` ends with no axis lengthened more
     /// than [`LARGEST_DRAWN_SCALE`] times, the instances it is nested in counted.
     fn moderate_scale(

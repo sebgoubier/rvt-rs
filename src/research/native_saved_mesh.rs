@@ -6441,6 +6441,18 @@ mod tests {
             assert!(up > 0., "wound against its normal");
             assert!(decode_on(&graph, false).primitives.is_empty());
         }
+        // Those of a machine with every bolt are left out before their faces are meshed; a
+        // flagged instance that only turns, drawn before scales were, is not one of them.
+        let crowd = |size: f64| {
+            let mut many = scaled_instance([[size, 0., 0.], [0., size, 0.], [0., 0., size]]);
+            many.objects[1].class_name = "Geometry".into();
+            many.objects[1].fields = crate::graph_value::Fv::from_value(&serde_json::json!({
+                "m_GInfo": {"m_flags": 0}, "m_pFaces": vec![0; 20_001],
+            }));
+            decode(&many).diagnostics.join(" ")
+        };
+        assert!(crowd(2.).ends_with("scaled instances of too many faces"));
+        assert!(!crowd(1.).contains("scaled"));
         // A symbol drawn far larger than it is meshed would show its coarse cuts.
         let large = scaled_instance([[304.8, 0., 0.], [0., 304.8, 0.], [0., 0., 304.8]]);
         assert!(decode(&large).primitives.is_empty());
