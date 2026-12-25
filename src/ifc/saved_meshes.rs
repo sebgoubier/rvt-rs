@@ -138,6 +138,19 @@ pub const REDIRECTED_ROOF_PROPERTY: &str = "RedirectedRoof";
 const COLLAPSED_RULED_CATEGORY_REFUSAL: &str =
     "collapsed ruled profile outside the measured duct fittings";
 
+/// Whether a body is refused for a ruled face one profile of which is a point: the
+/// export draws it on duct fittings alone. The viewer draws it on every category, as
+/// it would otherwise show the element's box for having read one more of its faces.
+fn refused_for_collapsed_profile(
+    meshes: &GraphicsMeshes,
+    category: Option<i64>,
+    viewer_faces: bool,
+) -> bool {
+    meshes.has_collapsed_ruled_profile
+        && !viewer_faces
+        && category != Some(crate::partition_element_records::OST_DUCT_FITTING)
+}
+
 /// How far above its base a wall's saved mesh must start, and below its top,
 /// for [`attach_scoped_with_control`] to draw a wall that embeds a curtain
 /// wall from it, feet (#1385, RE-340). On the BIM4LCA office as built and at
@@ -1559,9 +1572,7 @@ fn attach_impl(
                 .insert(element.identity.element_id);
             return Ok(());
         }
-        if element.meshes.has_collapsed_ruled_profile
-            && category != Some(crate::partition_element_records::OST_DUCT_FITTING)
-        {
+        if refused_for_collapsed_profile(&element.meshes, category, viewer_faces) {
             // Preserve an existing decoder refusal for a body already partial.
             // Complete bodies outside the measured category keep their boxes;
             // their meshes must not supply quantities or raised wall bodies either.
@@ -4128,6 +4139,22 @@ mod tests {
             [10.0, 4.0, 0.0],
             0.8
         ));
+    }
+
+    #[test]
+    fn a_collapsed_ruled_profile_keeps_its_body_for_the_viewer_only() {
+        use crate::partition_element_records::{OST_DUCT_FITTING, OST_SITE};
+        let collapsed = GraphicsMeshes {
+            has_collapsed_ruled_profile: true,
+            primitives: vec![primitive(1)],
+            ..Default::default()
+        };
+        let upstream = SavedMeshFidelity::default().viewer_faces;
+        let viewer = SavedMeshFidelity::viewer().viewer_faces;
+        let refused = |category, route| refused_for_collapsed_profile(&collapsed, category, route);
+        assert!(refused(Some(OST_SITE), upstream) && refused(None, upstream));
+        assert!(!refused(Some(OST_DUCT_FITTING), upstream));
+        assert!(!refused(Some(OST_SITE), viewer) && !refused(None, viewer));
     }
 
     #[test]
