@@ -7,8 +7,10 @@
 //! ([`crate::native_parametric_mesh::with_viewer_route`]) the bound follows the
 //! radius ([`viewer_chord`]), a step is only put where the saved samples leave a gap
 //! wider than it ([`fill_gaps`]), and the vertices inside a face that its shape does
-//! not need are taken out ([`thin_interior`]). A face's border is never thinned: its
-//! neighbours hold the same points. Off that route nothing here is called.
+//! not need are taken out ([`thin_interior`]). A face's border is never thinned, so the
+//! points it shares with its neighbours stay shared. Two curved faces that each step
+//! between the saved samples of one edge may part there, by a chord error at most. Off
+//! that route nothing here is called.
 use std::collections::HashMap;
 
 /// The exporter's chord error (feet), and the finest the viewer asks.
@@ -259,10 +261,9 @@ impl Thinning {
             let [a, b, c] = self.corners(t);
             let area = cross(sub(b, a), sub(c, a));
             let length = dot(area, area).sqrt();
-            if length <= 1e-10
-                || dot(area, limits.facing) < 0.5 * length
-                || self.turn(t) < limits.turned
-            {
+            // Written so that a star that faces nowhere (a NaN) is left alone.
+            let faces_as_before = dot(area, limits.facing) >= 0.5 * length;
+            if length <= 1e-10 || !faces_as_before || self.turn(t) < limits.turned {
                 return None;
             }
             made.push((t, Vec::new()));

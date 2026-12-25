@@ -123,8 +123,19 @@ pub(crate) fn at_viewer_density() -> bool {
     VIEWER_ROUTE.get() && !EXPORT_DENSITY.get()
 }
 
-/// Run `mesh` at the exporter's density on this thread, whatever the route: a face
-/// the viewer's grid cannot draw is tried on it before it is left out.
+/// `drawn`, or where the viewer's grid refused it, what `mesh` draws at the exporter's
+/// density. The first refusal stands if that fails too.
+pub(crate) fn or_at_export_density<T>(
+    drawn: Result<T>,
+    mesh: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if drawn.is_ok() || !at_viewer_density() {
+        return drawn;
+    }
+    with_export_density(mesh).or(drawn)
+}
+
+/// Run `mesh` at the exporter's density on this thread, whatever the route.
 pub(crate) fn with_export_density<T>(mesh: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {

@@ -4639,13 +4639,10 @@ pub(crate) fn graphics_impl<'a>(
                     // styles is drawn a region a primitive, each with its style,
                     // for the materials by part.
                     let mut parts = face_parts_indexed(g, index, fi, hermite, viewer);
-                    if viewer && !recover_hermite && parts.is_err() {
-                        let fine = crate::native_parametric_mesh::with_export_density(|| {
+                    if viewer && !recover_hermite {
+                        parts = crate::native_parametric_mesh::or_at_export_density(parts, || {
                             face_parts_indexed(g, index, fi, HermiteFaces::Bounded, viewer)
                         });
-                        if fine.is_ok() {
-                            parts = fine;
-                        }
                     }
                     #[cfg(feature = "unstable-research")]
                     if recover_planar_corner
@@ -7160,7 +7157,7 @@ mod tests {
                 panic!("two primitives expected: {}", meshes.primitives.len());
             };
             let key = |p: &[f64; 3]| p.map(|x| (x * 1e7).round() as i64);
-            let arc = |vertices: &[[f64; 3]]| -> std::collections::BTreeSet<[i64; 3]> {
+            let arc = |vertices: &[[f64; 3]]| -> BTreeSet<[i64; 3]> {
                 vertices
                     .iter()
                     .filter(|p| p[2].abs() < 1e-9 && (p[0].hypot(p[1]) - 1.).abs() < 1e-9)
@@ -7172,9 +7169,26 @@ mod tests {
         };
         assert_eq!(triangles(true), 16);
         assert!(triangles(false) > 30, "{}", triangles(false));
-        // A face the viewer's grid refuses is drawn at the export's density.
         let fine = crate::native_parametric_mesh::with_export_density(|| triangles(true));
         assert_eq!(fine, triangles(false));
+    }
+
+    // A face the viewer's grid refuses is drawn at the export's density, on the
+    // viewer's route alone; refused there too, it keeps its first refusal.
+    #[test]
+    fn face_the_viewer_grid_refuses_is_drawn_at_the_export_density() {
+        use crate::native_parametric_mesh::{
+            at_viewer_density, or_at_export_density, with_viewer_route,
+        };
+        let refused = || Err::<bool, _>(anyhow::anyhow!("first"));
+        let again = || Ok(at_viewer_density());
+        with_viewer_route(true, || {
+            assert!(!or_at_export_density(refused(), again).unwrap());
+            assert!(at_viewer_density());
+            let twice = or_at_export_density(refused(), || anyhow::bail!("second"));
+            assert_eq!(twice.unwrap_err().to_string(), "first");
+        });
+        assert!(or_at_export_density(refused(), again).is_err());
     }
 
     // 3e-4 ft (0.09 mm) between the plane and the cylinder's edge, as a road marking
