@@ -285,9 +285,9 @@ pub enum IfcEntity {
     },
     /// The opening an element cuts in the wall at `host` (an index into
     /// `IfcModel::entities`) besides the one a door or window fills: a
-    /// rectangular wall opening's, a fire hose cabinet's, a door's in a
+    /// rectangular wall opening's, a fire hose cabinet's, a door's or window's in a
     /// second wall and a curtain wall's, voiding the wall with no filling
-    /// element, as Revit's export writes it (RE-321, #1165). `tag` is the
+    /// element, as Revit's export writes it (RE-321, #1165, RE-572). `tag` is the
     /// cutting element's ElementId and `name` the wall's. Placed as a
     /// [`IfcEntity::WallProfileOpening`] is: `outline_feet` in the wall's
     /// vertical plane, extruded `thickness_feet` centred on the plane
@@ -299,8 +299,9 @@ pub enum IfcEntity {
     /// name of the entity at `reference_from`; `recess` says it does not pass
     /// through the wall; `quantities` says its `Qto_OpeningElementBaseQuantities`
     /// holds `Width` too. `Height` and `Depth` are written on every one whose
-    /// wall has its `Qto_WallBaseQuantities.Width`: no opening of a measured
-    /// export lacks a `Depth` Revit writes. With base quantities off neither
+    /// wall has its `Qto_WallBaseQuantities.Width`, but on one cut from a solid
+    /// (RE-572): no other opening of a measured export lacks a `Depth` Revit
+    /// writes. With base quantities off neither
     /// the wall nor the opening has a quantity set, as in Revit's export
     /// (#1947). One with no outline is not written: its wall is drawn from its
     /// saved mesh, which has the cut (RE-554).
@@ -397,7 +398,8 @@ pub enum IfcEntity {
     DoorOperations { operations: Vec<(usize, String)> },
     /// An `IfcGroup` of building elements (indices into `IfcModel::entities`) and the
     /// `IfcRelAssignsToGroup` that holds them: the bars of a set of reinforcement, or of an
-    /// area reinforcement (RE-543).
+    /// area reinforcement (RE-543), or what a model group holds (RE-599). Such a group can hold
+    /// openings, and other groups that come before it.
     Group {
         /// The ElementId of the Revit element it stands for, whose GlobalId it has.
         id: u32,
@@ -416,6 +418,37 @@ pub enum IfcEntity {
         /// ([`IfcEntity::WallCutOpening`]).
         reference: Option<String>,
     },
+    /// The location lines of walls, from which the writer gives a wall its `Axis` (RE-606).
+    WallAxes { lines: Vec<WallLine> },
+}
+
+/// A wall's location line, in plan, and from where to where along it the wall goes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct WallLine {
+    /// The wall, an index into `IfcModel::entities`.
+    pub element: usize,
+    /// The line's two ends as drawn, model feet.
+    pub line_feet: [[f64; 2]; 2],
+    /// Its middle, where it's an arc.
+    pub middle_feet: Option<[f64; 2]>,
+    /// How far the wall goes, by the shape that Revit saved for it. `None` where there's no such
+    /// shape or it doesn't say.
+    pub reach: Option<WallReach>,
+}
+
+/// From where to where a wall goes along its [`WallLine`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct WallReach {
+    /// Feet from the line's start, below zero before it.
+    pub along_feet: [f64; 2],
+    /// Whether [`Self::along_feet`] is where planes of the wall's saved shape meet. Those are in
+    /// double precision, and its corners in single.
+    #[serde(default)]
+    pub exact: bool,
+    /// The height of its lowest point, model feet.
+    pub foot_feet: f64,
 }
 
 /// One line of an [`IfcEntity::Grid`], written as an `IfcGridAxis`.
@@ -427,6 +460,9 @@ pub struct GridAxis {
     /// Its ends in plan, model feet.
     pub start_feet: [f64; 2],
     pub end_feet: [f64; 2],
+    /// The point half way along it, where it is an arc.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through_feet: Option<[f64; 2]>,
     /// Whether it runs the way the first axis of its set does.
     pub same_sense: bool,
 }
@@ -1613,6 +1649,32 @@ pub struct PropertySet {
     pub properties: Vec<Property>,
 }
 
+/// Whether an element written as `ifc_type`, with `set` as its own property set, is drawn as a
+/// wall is: an `IfcWall`, or a wall that its "Export to IFC As" writes as another class, as the
+/// linings of a housing block are `IfcCovering` (RE-608). Revit's exports cut the openings of
+/// such a wall and give it an `Axis` all the same. A curtain wall is none: its parts draw it.
+pub(crate) fn drawn_as_wall(ifc_type: &str, set: Option<&PropertySet>) -> bool {
+    match ifc_type.to_ascii_uppercase().as_str() {
+        "IFCWALL" | "IFCWALLSTANDARDCASE" => true,
+        "IFCCURTAINWALL" => false,
+        _ => set.is_some_and(|set| {
+            set.properties.iter().any(|property| {
+                property.name == "RevitClass"
+                    && matches!(&property.value, PropertyValue::Text(class)
+                        if class == "SWall" || class == "ArcWall")
+            })
+        }),
+    }
+}
+
+impl IfcEntity {
+    /// Whether the entity is an element that is [`drawn_as_wall`].
+    pub(crate) fn is_drawn_as_wall(&self) -> bool {
+        matches!(self, IfcEntity::BuildingElement { ifc_type, property_set, .. }
+            if drawn_as_wall(ifc_type, property_set.as_ref()))
+    }
+}
+
 impl PropertySet {
     /// The set Revit's export gives a storey (#35): `Pset_BuildingStoreyCommon`
     /// with `AboveGround` unknown. Its IFC2X3 export of the RE1 models also
@@ -1680,6 +1742,10 @@ pub struct StoreyProperties {
     /// The Level's yes/no parameter `Pset_BuildingStoreyCommon.EntranceLevel`
     /// (or `EntranceLevel`), where it holds a value.
     pub entrance_level: Option<bool>,
+    /// What Revit calls a Level, and its type: the storey's `ObjectType`, on a file from
+    /// before Revit 2026.
+    #[serde(default)]
+    pub object_type: Option<String>,
 }
 
 /// A single property inside a [`PropertySet`].

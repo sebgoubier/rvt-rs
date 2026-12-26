@@ -23,9 +23,8 @@ at most 400 of them passed a body whose untested vertex failed a column, and
 moved the columns when a mesh only gained vertices. The bodies are
 scored one process each over the CPUs (RVT_MESH_WORKERS sets the count), by
 the same arithmetic wherever a body runs, so the output does not depend on
-it. Bodies exist in the default export of a Revit 2023 to 2027 file (since
-#1191) and, on any release, in one made with `--saved-meshes`; an export made
-with `--no-saved-meshes` prints none.
+it. Bodies exist in the default export of a Revit 2015 to 2027 file (#1191,
+#1158); an export made with `--no-saved-meshes` prints none.
 
 The bar (#1365, RE-331 section 8; Griffin, #1355): a body that both files
 write as true curves (true_curves.py: an extrusion of a circle or of an outline
@@ -146,20 +145,21 @@ def meshes(path, tags=None, source=None, model=None, role=None, settings=None, d
         report_lost_items(f"meshes {os.path.basename(path) if path else '(model)'}", part_ids)
     else:
         parts_read.extend(part_ids)
-    out = {}
+    out, taken = {}, {}
     for element, parts in chosen:
-        triangles = []
-        for part in parts:
-            if part.id() not in shapes:
-                continue
-            verts, faces = shapes[part.id()]
-            if len(verts) and len(faces):
-                triangles.append(frame(verts)[faces])
-        if not triangles:
+        drawn = [part.id() for part in parts if part.id() in shapes]
+        if not any(len(array) for part in drawn for array in shapes[part][1:]):
             continue
+        # Revit writes a roof and the slab it consists of with one Tag, and the slab is the
+        # body of both.
+        held = taken.setdefault(element.Tag, set())
+        triangles = [out[element.Tag][2]] if element.Tag in out else []
+        for part in drawn:
+            verts, faces = shapes[part]
+            if part not in held and len(verts) and len(faces):
+                triangles.append(frame(verts)[faces])
+            held.add(part)
         triangles = np.concatenate(triangles)
-        if element.Tag in out:
-            triangles = np.concatenate([out[element.Tag][2], triangles])
         out[element.Tag] = (element.is_a(), element.ObjectType or "", triangles)
         if role in DESCRIBE:
             DESCRIBED.setdefault(role, {})[element.Tag] = DESCRIBE[role](element)

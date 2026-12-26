@@ -14,12 +14,22 @@ const IDENTITY: GraphicsTransform = [
     [0., 0., 1., 0.],
     [0., 0., 0., 1.],
 ];
+/// What an instance draws, and where it puts it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Placed {
+    /// The symbol, by ElementId; None where the instance doesn't name one.
+    pub symbol: Option<u64>,
+    /// Where the symbol's origin goes.
+    pub origin: [f64; 3],
+}
 #[derive(Debug, Clone, Serialize)]
 pub struct SelectedGraphics {
     pub object_index: usize,
     /// None denotes the supplied root graph; Some identifies a resolved symbol graph.
     pub source_owner_id: Option<u64>,
     pub world_transform: GraphicsTransform,
+    /// The first instance on the way here, None where there is none (RE-642).
+    pub placed: Option<Placed>,
     pub path: Vec<usize>,
     /// Whether a node on the way here is flagged not visible. Only a
     /// selection made including hidden branches holds any (RE-318).
@@ -181,7 +191,7 @@ pub fn select_graphics_including_filtered_at_detail<'a>(
 /// reads, in a filter the `GImposter` rule (RE-300) sets aside, the display mesh
 /// of a typed render-library asset ([`Walker::rendered_asset_mesh`]): the
 /// rendered content (trees, shrubs, people) Revit draws at Fine. Off on every
-/// route but the rendered-content pass and
+/// route but the rendered-content pass (RE-628) and
 /// [`select_rendered_assets_with_resolver_at_detail`].
 pub(crate) fn select_graphics_impl<'a>(
     graph: &'a ObjectGraph,
@@ -192,9 +202,6 @@ pub(crate) fn select_graphics_impl<'a>(
     rendered_assets: bool,
     pre2023: bool,
 ) -> GraphicsSelection {
-    // The viewer reads them on every release; no export of 2015 to 2022 does.
-    let rendered_assets =
-        rendered_assets && (!pre2023 || crate::native_parametric_mesh::on_viewer_route());
     select_graphics_profile(
         graph,
         resolver,
@@ -300,6 +307,7 @@ struct Walker<'a, 'r> {
     graph: &'a ObjectGraph,
     resolver: &'r dyn Fn(u64) -> Option<&'a ObjectGraph>,
     source_owner_id: Option<u64>,
+    placed: Option<Placed>,
     detail_level: i64,
     ancestry: Vec<(Option<u64>, usize)>,
     result: GraphicsSelection,
@@ -340,6 +348,7 @@ impl<'a, 'r> Walker<'a, 'r> {
             resolver,
             detail_level,
             source_owner_id: None,
+            placed: None,
             ancestry: Vec::new(),
             result: GraphicsSelection::default(),
             visits: 0,
@@ -465,6 +474,7 @@ impl Walker<'_, '_> {
                     object_index: index,
                     source_owner_id: self.source_owner_id,
                     world_transform: matrix,
+                    placed: self.placed,
                     path: path.clone(),
                     hidden: self.hidden_depth > 0,
                     filtered: self.filtered_depth > 0,
@@ -673,6 +683,15 @@ impl Walker<'_, '_> {
                     return Err("unsupported instance-info class".into());
                 }
                 let transform = read_transform(&self.graph.objects[info].fields["m_Trf"])?;
+                let outer = self.placed;
+                let first = outer.or(Some(Placed {
+                    symbol: crate::native_metadata::identifier(
+                        &self.graph.objects[info].fields["m_symbolId"],
+                    )
+                    .ok()
+                    .and_then(|id| u64::try_from(id).ok()),
+                    origin: std::array::from_fn(|k| transform[k][3]),
+                }));
                 let embedded_pointer = &obj.fields["m_oEmbeddedSymbolGRep"];
                 if embedded_pointer["pointer_token"].as_u64() == Some(0) {
                     let info_fields = &self.graph.objects[info].fields;
@@ -706,17 +725,20 @@ impl Walker<'_, '_> {
                         .or_insert_with(|| edge_index(target));
                     self.graph = target;
                     self.source_owner_id = Some(symbol);
+                    self.placed = first;
                     self.visit(0, multiply(matrix, transform), path);
                     self.graph = previous_graph;
                     self.source_owner_id = previous_owner;
                 } else {
                     let embedded = self.target(index, embedded_pointer)?;
+                    self.placed = first;
                     self.visit(embedded, multiply(matrix, transform), path);
                 }
                 if by_matrix {
                     self.scaled
                         .push((before.0..self.result.selected.len(), self.faces - before.1));
                 }
+                self.placed = outer;
             }
             // A flip control is a grip drawn in a view: an origin, a base and a
             // length, and no pointer, so no surface (RE-303, RE-397). The
@@ -1309,6 +1331,7 @@ mod tests {
                     object_index,
                     source_owner_id: None,
                     world_transform: super::IDENTITY,
+                    placed: None,
                     path: Vec::new(),
                     hidden: false,
                     filtered: false,

@@ -1628,7 +1628,7 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
             // farthest the profile reaches.
             Curve::Hermite { .. } | Curve::Nurbs { .. } | Curve::Helix { .. } => {
                 // Past its range such a curve stays at its end, and the face with it.
-                if !matches!(profile, Curve::Hermite { .. }) {
+                if on_viewer_route() && !matches!(profile, Curve::Hermite { .. }) {
                     let range = profile.range();
                     let slack = 1e-3 * (range[1] - range[0]);
                     ensure!(

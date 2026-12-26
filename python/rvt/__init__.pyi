@@ -69,7 +69,7 @@ Keys:
   decompressed stream bytes.
 - ``fields`` (list[TypedField]): decoded schema fields.
 - ``parameters`` (list[dict]): AProperty* value carriers, then, on Revit
-  2011 to 2027 files (2011 to 2022 experimentally), the saved parameters of the element and its type,
+  2008 to 2027 files (2008 to 2022 experimentally), the saved parameters of the element and its type,
   as ``rvt-elements`` lists them: ``name`` (str | None), ``parameter_id``
   (int), ``kind``, ``storage_type``, ``spec_type_id``, ``group_type_id``,
   ``value`` (internal units), ``si_value`` / ``si_unit``, ``target_name``,
@@ -77,6 +77,15 @@ Keys:
   ``source_element_id`` and ``source_class`` (#35, RE-207).
 - ``typed`` (dict | None): the typed projection for Level / Wall /
   Floor / Door / Window / Room / Material; ``None`` for other classes.
+"""
+
+TypedSavedElement = dict[str, Union[int, str]]
+"""Return shape of one entry in `RevitFile.saved_elements()`.
+
+Keys: ``id`` (int), ``unique_id`` (str), ``class_name`` (str, the file's own
+name for the class of the element's record) and, where the element has one,
+``level_id``, ``owner_view_id``, ``family_id``, ``owner_id``,
+``created_phase_id``, ``demolished_phase_id`` and ``design_option_id`` (int).
 """
 
 TypedElementCounts = dict[str, Union[int, dict[str, int]]]
@@ -320,6 +329,19 @@ class RevitFile:
         ``RuntimeWarning`` says so.
         """
 
+    def saved_elements(self) -> list[TypedSavedElement]:
+        """Return every element saved in the file, decoded further or not,
+        by ElementId: its ``UniqueId``, class, level, phases, owner and
+        design option. Curtain grid lines, top rails, groups, views and
+        types are among them. Matches ``rvt-elements --all``. Revit 2015 to
+        2027.
+
+        A ``UserWarning`` says how many of the file's elements aren't in the
+        list, where a partition is over the limits the file was opened with
+        (``max_stream_bytes``, ``max_inflate_bytes``). Raises ``ValueError``
+        where none can be read.
+        """
+
     def element_counts(self) -> TypedElementCounts:
         """Return decoded element counts as ``{"total": int,
         "by_class": dict[str, int]}``. Matches ``rvt-elements
@@ -353,7 +375,7 @@ class RevitFile:
         have read, and the IFC is still returned, with a
         ``RuntimeWarning`` naming it. No option raises a work budget.
 
-        Every element of a Revit 2023 to 2027 file that would be a bounding
+        Every element of a Revit 2015 to 2027 file that would be a bounding
         box is drawn from the mesh Revit saved for it where all of a mesh
         decodes, as ``rvt-ifc`` draws them; ``saved_meshes=False`` keeps
         their bounding boxes (``rvt-ifc --no-saved-meshes``). On Revit 2024 to

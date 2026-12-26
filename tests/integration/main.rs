@@ -7,6 +7,8 @@
 // per file that uses it, as when every file was its own binary.
 #![allow(clippy::duplicate_mod)]
 
+#[path = "../addin_references.rs"]
+mod addin_references;
 #[path = "../arc_wall_corpus.rs"]
 mod arc_wall_corpus;
 #[path = "../assemblies.rs"]
@@ -53,6 +55,8 @@ mod door_operations;
 mod door_overall_sizes;
 #[path = "../door_type_global_ids.rs"]
 mod door_type_global_ids;
+#[path = "../door_window_base_quantities.rs"]
+mod door_window_base_quantities;
 #[path = "../duct_and_pipe_ports.rs"]
 mod duct_and_pipe_ports;
 #[path = "../duct_fields.rs"]
@@ -85,6 +89,8 @@ mod element_records_2025;
 mod elements_that_draw;
 #[path = "../export_decisions_counts.rs"]
 mod export_decisions_counts;
+#[path = "../export_parameters_before_2023.rs"]
+mod export_parameters_before_2023;
 #[path = "../family_2014_extrusions.rs"]
 mod family_2014_extrusions;
 #[path = "../family_blends.rs"]
@@ -133,28 +139,42 @@ mod level_names;
 mod level_parameters;
 #[path = "../level_shared_elevation.rs"]
 mod level_shared_elevation;
+#[path = "../linked_ifc_merge.rs"]
+mod linked_ifc_merge;
 #[path = "../mep_connections.rs"]
 mod mep_connections;
 #[path = "../mep_elements.rs"]
 mod mep_elements;
 #[path = "../mep_systems.rs"]
 mod mep_systems;
+#[path = "../model_groups.rs"]
+mod model_groups;
 #[path = "../names_from_id_lists.rs"]
 mod names_from_id_lists;
+#[path = "../names_in_the_files_language.rs"]
+mod names_in_the_files_language;
 #[path = "../native_current_records.rs"]
 mod native_current_records;
+#[path = "../native_linked_models.rs"]
+mod native_linked_models;
 #[path = "../native_partitions_walk.rs"]
 mod native_partitions_walk;
 #[path = "../native_phases.rs"]
 mod native_phases;
 #[path = "../nested_parts.rs"]
 mod nested_parts;
+#[path = "../notched_stairs.rs"]
+mod notched_stairs;
 #[path = "../old_add_in_data.rs"]
 mod old_add_in_data;
 #[path = "../old_save_revit_class.rs"]
 mod old_save_revit_class;
 #[path = "../old_wall_types.rs"]
 mod old_wall_types;
+#[path = "../older_walls.rs"]
+mod older_walls;
+#[path = "../one_member_partitions.rs"]
+mod one_member_partitions;
 #[path = "../opening_cut_limits.rs"]
 mod opening_cut_limits;
 #[path = "../opening_solids.rs"]
@@ -167,8 +187,12 @@ mod partition_record_chain;
 mod partition_scanner;
 #[path = "../phase_filter.rs"]
 mod phase_filter;
+#[path = "../pipe_constraints.rs"]
+mod pipe_constraints;
 #[path = "../port_nesting.rs"]
 mod port_nesting;
+#[path = "../pre2011_native_records.rs"]
+mod pre2011_native_records;
 #[path = "../pre2015_native_records.rs"]
 mod pre2015_native_records;
 #[path = "../project_corpus_smoke.rs"]
@@ -179,6 +203,8 @@ mod project_count_fixtures;
 mod proxy_ports;
 #[path = "../railing_bodies.rs"]
 mod railing_bodies;
+#[path = "../railing_height_before_2024.rs"]
+mod railing_height_before_2024;
 #[path = "../railing_type.rs"]
 mod railing_type;
 #[path = "../re15_geometry_invariants.rs"]
@@ -197,6 +223,8 @@ mod resource_limits_cli;
 mod revit_global_ids;
 #[path = "../revit_property_sets.rs"]
 mod revit_property_sets;
+#[path = "../rooms_by_their_solid.rs"]
+mod rooms_by_their_solid;
 #[path = "../rooms_floors_from_records_only.rs"]
 mod rooms_floors_from_records_only;
 #[path = "../rvt_dump_cli.rs"]
@@ -215,6 +243,8 @@ mod rvt_schedule_cli;
 mod samples;
 #[path = "../saved_hermite_recovery.rs"]
 mod saved_hermite_recovery;
+#[path = "../saved_mesh_face_regions.rs"]
+mod saved_mesh_face_regions;
 #[path = "../saved_mesh_limits.rs"]
 mod saved_mesh_limits;
 #[path = "../saved_shared_plane_boundary.rs"]
@@ -245,6 +275,10 @@ mod spatial_property_sets;
 mod stairs_before_2024;
 #[path = "../steel_sections.rs"]
 mod steel_sections;
+#[path = "../stored_storey_ids.rs"]
+mod stored_storey_ids;
+#[path = "../storeys_at_one_elevation.rs"]
+mod storeys_at_one_elevation;
 #[path = "../storeys_without_a_level.rs"]
 mod storeys_without_a_level;
 #[path = "../stream_layout.rs"]
@@ -267,14 +301,22 @@ mod typed_no_geometry_types;
 mod unfilled_openings;
 #[path = "../value_sources_offsets.rs"]
 mod value_sources_offsets;
+#[path = "../viewports_against_api.rs"]
+mod viewports_against_api;
 #[path = "../views.rs"]
 mod views;
 #[path = "../walker_to_ifc_integration.rs"]
 mod walker_to_ifc_integration;
+#[path = "../wall_axis.rs"]
+mod wall_axis;
 #[path = "../wall_columns.rs"]
 mod wall_columns;
 #[path = "../wall_ends.rs"]
 mod wall_ends;
+#[path = "../wall_in_wall_opening.rs"]
+mod wall_in_wall_opening;
+#[path = "../wall_parameters_2019.rs"]
+mod wall_parameters_2019;
 #[path = "../wall_profile_openings.rs"]
 mod wall_profile_openings;
 

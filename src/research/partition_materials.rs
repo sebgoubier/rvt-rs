@@ -83,10 +83,21 @@ impl MaterialAppearance {
 /// A material as its own record holds it (RE-547): the `Material` of its `MaterialElem`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MaterialRecord {
-    /// `m_name`.
+    /// Its name as Revit gives it: `m_name`, from after its first colon where it has one.
     pub name: String,
+    /// `m_name` as it's saved.
+    pub saved_name: String,
     /// `m_color`, `m_transparency` and `m_shininess`, `None` where one is out of range.
     pub appearance: Option<MaterialAppearance>,
+}
+
+/// A material's saved name as Revit's API and its IFC export give it: from after its first
+/// colon (RE-547 section 5). Revit takes no colon in a name that's typed, so few have one.
+fn shown_name(saved: &str) -> &str {
+    match saved.split_once(':') {
+        Some((_, shown)) if !shown.is_empty() => shown,
+        _ => saved,
+    }
 }
 
 impl MaterialRecord {
@@ -105,7 +116,8 @@ impl MaterialRecord {
             })
         };
         (!name.is_empty()).then(|| Self {
-            name: name.to_string(),
+            name: shown_name(name).to_string(),
+            saved_name: name.to_string(),
             appearance: appearance(),
         })
     }
@@ -324,21 +336,19 @@ fn scan_material_appearances_uncached(
             continue;
         };
         let buf = inflated.bytes();
-        for at in memchr::memmem::find_iter(buf, &[1u8, 0, 0, 0]) {
+        let read = crate::cores::find_each(buf, &[1u8, 0, 0, 0], |at| {
             let id_at = at + 4;
             let tag_at = id_at + MATERIAL_TAG_OFFSET;
             if buf.get(tag_at..tag_at + 2) != Some(&tag[..]) {
-                continue;
+                return None;
             }
-            let Some(id) = le_bytes::u64_at(buf, id_at)
-                .and_then(|id| u32::try_from(id).ok())
-                .filter(|id| declared.contains(id))
-            else {
-                continue;
-            };
-            let Some(appearance) = appearance_at(buf, id_at) else {
-                continue;
-            };
+            let id = u32::try_from(le_bytes::u64_at(buf, id_at)?).ok()?;
+            if !declared.contains(&id) {
+                return None;
+            }
+            Some((id, appearance_at(buf, id_at)?))
+        });
+        for (id, appearance) in read {
             match found.get_mut(&id) {
                 None => {
                     found.insert(id, Some(appearance));
@@ -540,21 +550,19 @@ fn scan_material_names_uncached(
             continue;
         };
         let buf = inflated.bytes();
-        for at in memchr::memmem::find_iter(buf, &[1u8, 0, 0, 0]) {
+        let read = crate::cores::find_each(buf, &[1u8, 0, 0, 0], |at| {
             let id_at = at + 4;
             let tag_at = id_at + MATERIAL_TAG_OFFSET;
             if buf.get(tag_at..tag_at + 2) != Some(&tag[..]) {
-                continue;
+                return None;
             }
-            let Some(id) = le_bytes::u64_at(buf, id_at)
-                .and_then(|id| u32::try_from(id).ok())
-                .filter(|id| declared.contains(id))
-            else {
-                continue;
-            };
-            let Some(name) = name_at(buf, id_at, revit_version) else {
-                continue;
-            };
+            let id = u32::try_from(le_bytes::u64_at(buf, id_at)?).ok()?;
+            if !declared.contains(&id) {
+                return None;
+            }
+            Some((id, name_at(buf, id_at, revit_version)?))
+        });
+        for (id, name) in read {
             match found.get_mut(&id) {
                 None => {
                     found.insert(id, Some(name));
@@ -727,7 +735,7 @@ fn scan_category_material_entry(
             continue;
         };
         let buf = inflated.bytes();
-        for at in memchr::memmem::find_iter(buf, &pattern) {
+        for at in crate::cores::places(buf, &pattern) {
             if let Some(material) = le_bytes::u64_at(buf, at + pattern.len()) {
                 found.insert(material);
             }
@@ -804,7 +812,7 @@ pub fn scan_materials_32(
             continue;
         };
         let buf = inflated.bytes();
-        for tag_at in memchr::memmem::find_iter(buf, &material_tag) {
+        for tag_at in crate::cores::places(buf, &material_tag) {
             let Some(id_at) = tag_at.checked_sub(MATERIAL_TAG_OFFSET_2023) else {
                 continue;
             };
@@ -903,7 +911,7 @@ fn scan_category_material_2023(
             continue;
         };
         let buf = inflated.bytes();
-        for at in memchr::memmem::find_iter(buf, &pattern) {
+        for at in crate::cores::places(buf, &pattern) {
             let entry = |offset: usize, len: usize| buf.get(at + offset..at + offset + len);
             let word = le_bytes::u32_at(buf, at + 8);
             if !matches!(word, Some(1 | 2)) {
@@ -950,7 +958,7 @@ fn scan_material_appearances_2023(
             continue;
         };
         let buf = inflated.bytes();
-        for tag_at in memchr::memmem::find_iter(buf, &material_tag) {
+        for tag_at in crate::cores::places(buf, &material_tag) {
             let Some(id_at) = tag_at.checked_sub(MATERIAL_TAG_OFFSET_2023) else {
                 continue;
             };

@@ -13,7 +13,7 @@ AEC users without overstating current capability.
 | Tests | Add fixture assertions that prevent false-positive decode claims | `tests/project_corpus_smoke.rs`, `tests/walker_to_ifc_integration.rs` |
 | Viewer UX | Make unsupported-file states clearer and accessible | `viewer/`, [`docs/viewer-privacy-posture.md`](viewer-privacy-posture.md) |
 
-## Open Remainders (as of 2026-12-22)
+## Open Remainders (as of 2026-12-23)
 
 The issue tracker is the source of truth; this is its state today, by
 milestone, with each issue's own title. Pick one rather than re-opening a
@@ -21,11 +21,10 @@ solved carrier: the reports under `reports/element-framing/` say what each
 negative result ruled out, and [`ROADMAP.md`](../ROADMAP.md) says what each
 milestone is for.
 
-### 0.31.0: IFC geometry and element data
+### 0.32.0: IFC geometry and element data
 
 | Issue | Remainder |
 |---|---|
-| [#2339](https://github.com/DrunkOnJava/rvt-rs/issues/2339) | System family names in files saved outside ENU and PTB: rvt-rs writes the English family where Revit's export gives another |
 | [#2331](https://github.com/DrunkOnJava/rvt-rs/issues/2331) | Views reader: which fields move out of research into the stable API (#2289's stable-field list) |
 | [#2330](https://github.com/DrunkOnJava/rvt-rs/issues/2330) | symbol_graphics: 43 faces left untessellated and 8 HermiteSurf faces, from #2324's comparison with rvt-prt |
 | [#2311](https://github.com/DrunkOnJava/rvt-rs/issues/2311) | Stairs holding a sketched run get no stair type, where Revit's exporter names some from the run's path |
@@ -47,7 +46,6 @@ milestone is for.
 | [#2085](https://github.com/DrunkOnJava/rvt-rs/issues/2085) | Family instances that stay boxes: expose symbol geometry and instance placement |
 | [#2082](https://github.com/DrunkOnJava/rvt-rs/issues/2082) | Report: Revit 2024 MEP model, 2,120 bodies stay record boxes (GHermiteSpline profiles, edge sample mismatches, no saved mesh) |
 | [#1987](https://github.com/DrunkOnJava/rvt-rs/issues/1987) | Opening Reference, sloped floor PitchAngle and door FireRating write values Revit leaves out on the BIM4LCA housing (RE-381, RE-384, RE-354) |
-| [#1977](https://github.com/DrunkOnJava/rvt-rs/issues/1977) | Multistory stairs: Revit writes the stair once per storey (a ":2" copy with its flights, stringers, landing and railings), rvt-rs writes it once |
 | [#1973](https://github.com/DrunkOnJava/rvt-rs/issues/1973) | View graphic overrides: the classes are in the file's schema, no instance is located, and Revit's IFC export gives no oracle |
 | [#1962](https://github.com/DrunkOnJava/rvt-rs/issues/1962) | Saved parameters: built-in parameters' names and a family's built-in slots (#35 follow-up, RE-207) |
 | [#1870](https://github.com/DrunkOnJava/rvt-rs/issues/1870) | BIM4LCA office: wall 1348326's GLB layers start 0.49 ft from Revit's end, held there by a short-edge corner |
@@ -60,7 +58,6 @@ milestone is for.
 | [#1814](https://github.com/DrunkOnJava/rvt-rs/issues/1814) | Concrete housing at permit: wall ends 1.28 to 1.38 ft short where the box's join trim meets a partner whose join decides no reach; an end whose join step names an omitted target stops flat at the partner's near face (RE-488), and the issue's own six ends stay open |
 | [#1798](https://github.com/DrunkOnJava/rvt-rs/issues/1798) | Mullion NetSurfaceArea: 120 mullions of the concrete office and 127 of the timber office, as built, are still without a value after RE-441 |
 | [#1712](https://github.com/DrunkOnJava/rvt-rs/issues/1712) | volume_readings: a round bar cut at a slant has elliptical end faces, which the shell reading leaves as another reason |
-| [#1706](https://github.com/DrunkOnJava/rvt-rs/issues/1706) | Snowdon Towers Architectural: roofs 1916596 and 964559 stay level blocks (a plane edge across a curved face that is not isoparametric; a cylinder face with several trim loops) |
 | [#1698](https://github.com/DrunkOnJava/rvt-rs/issues/1698) | Beams: a body that is not Revit's solid (the concrete housing's 20 of 22 beams and the timber housing's 10 of 41; the office's 8 hollow tubes are Revit's since RE-470) |
 | [#1635](https://github.com/DrunkOnJava/rvt-rs/issues/1635) | Railings are written as record boxes, about a thousand times Revit's volume, and now sit inside their stairs |
 | [#1589](https://github.com/DrunkOnJava/rvt-rs/issues/1589) | research(rooms): read the height a room's area is taken at, so stepped rooms get their section's outline (follow-up of #90, RE-374) |
@@ -99,7 +96,6 @@ The requirements these serve, each with its bar, status and evidence, are in
 |---|---|
 | [#1636](https://github.com/DrunkOnJava/rvt-rs/issues/1636) | List the shipped rules that rest on one project, and the second model that could test each |
 | [#1565](https://github.com/DrunkOnJava/rvt-rs/issues/1565) | W5: a sealed registry for fresh held-out pairs, read only by the final 1.0 check |
-| [#1444](https://github.com/DrunkOnJava/rvt-rs/issues/1444) | rvt-rs reads no Revit assemblies; reinforcing bars, beam systems and trusses are read |
 | [#1209](https://github.com/DrunkOnJava/rvt-rs/issues/1209) | W7: coverings' GrossArea on ceilings in pieces (RE-297, RE-465); a cut ceiling whose saved face is one piece takes that face's area (RE-480), as does a family instance Revit writes as a covering whose saved mesh is one part (RE-484), and a ceiling in pieces, cut or not, takes the part of its saved mesh's top face that holds the face's first triangle (RE-486); a covering of several parts is left out |
 | [#1208](https://github.com/DrunkOnJava/rvt-rs/issues/1208) | W7: single-layer slabs' Width and Length, sloped floors' Depth and the stair landings' volume (RE-295, RE-298) |
 | [#1207](https://github.com/DrunkOnJava/rvt-rs/issues/1207) | W7: spaces' GrossVolume, stepped rooms' NetVolume and Revit 25's area quantities (RE-296) |

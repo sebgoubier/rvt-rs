@@ -19,7 +19,7 @@
 //! and 2024. A rectangular opening's `RectOpeningData.m_aPoint` is saved
 //! from 2019; 2015 to 2018 save only two corners in the wall's face
 //! (`m_lowerLeftCorner`, `m_upperRightCorner`), along the wall's location
-//! line and up, which [`rect_opening_boxes`] places on that line.
+//! line and up, which [`rect_opening_corners`] places on that line.
 
 use crate::graph_value::Fv;
 use crate::native_json::{finite_triple, identifier_i64};
@@ -253,9 +253,9 @@ pub fn walls_with_no_base_join(
         .collect())
 }
 
-/// For each of `ids` (rectangular wall openings' ElementIds), the box of the
-/// two corners its `RectOpeningData.m_aPoint` saves, `[min_x, min_y, min_z,
-/// max_x, max_y, max_z]` in feet: the opening's rectangle in the plane of
+/// For each of `ids` (rectangular wall openings' ElementIds), the
+/// two corners its `RectOpeningData.m_aPoint` saves, feet, one across from the
+/// other: the opening's rectangle in the plane of
 /// its wall, along the wall and up (RE-321). It is Revit's opening along the
 /// wall and up on all 30 of the BIM4LCA office as built and 24 at building
 /// permit, where the element record's bounding box, which is padded to
@@ -268,10 +268,10 @@ pub fn walls_with_no_base_join(
 /// its `m_hostId`'s record names, where that is one level `GLine`; 2019 to
 /// 2027 save both, and the two agree on every local opening that does. An
 /// opening with neither, or whose host has no such line, is left out.
-pub fn rect_opening_boxes(
+pub fn rect_opening_corners(
     rf: &mut RevitFile,
     ids: &BTreeSet<u64>,
-) -> anyhow::Result<BTreeMap<u64, [f64; 6]>> {
+) -> anyhow::Result<BTreeMap<u64, [[f64; 3]; 2]>> {
     if ids.is_empty() {
         return Ok(BTreeMap::new());
     }
@@ -298,7 +298,7 @@ pub fn rect_opening_boxes(
         let corners = data.fields.get("m_aPoint").and_then(Fv::as_array);
         if let Some([a, b]) = corners {
             if let (Some(a), Some(b)) = (finite_triple(a), finite_triple(b)) {
-                out.insert(id, corner_box(a, b));
+                out.insert(id, [a, b]);
             }
             return Ok(());
         }
@@ -343,21 +343,9 @@ pub fn rect_opening_boxes(
                 origin[2] + v,
             ]
         };
-        out.insert(id, corner_box(at(low), at(high)));
+        out.insert(id, [at(low), at(high)]);
     }
     Ok(out)
-}
-
-/// The box of two corners, `[min_x, min_y, min_z, max_x, max_y, max_z]`.
-fn corner_box(a: [f64; 3], b: [f64; 3]) -> [f64; 6] {
-    [
-        a[0].min(b[0]),
-        a[1].min(b[1]),
-        a[2].min(b[2]),
-        a[0].max(b[0]),
-        a[1].max(b[1]),
-        a[2].max(b[2]),
-    ]
 }
 
 /// The steps of a wall's record that leave its elevation a rectangle: all that
@@ -374,8 +362,44 @@ const RECTANGLE_STEPS: [&str; 8] = [
     "WallRefPlanesGStep",
 ];
 
+/// The steps that leave a wall's own outline as it is: what is cut out of it for its doors,
+/// windows, openings and the walls in it, and faces split for paint.
+const CUT_STEPS: [&str; 5] = [
+    "FaceSplittingGStep",
+    "WallCutoutGStep",
+    "WallEmbedWallGStep",
+    "WallRectOpeningGStep",
+    "WallShadowCutoutGStep",
+];
+
+/// Whether the outline an edited wall is extruded from (`VWallExtrusionHelper`) is one of two
+/// level and two plumb lines.
+fn sketched_rectangle(graph: &crate::native_parameters::ObjectGraph) -> bool {
+    use crate::native_form_geometry::{Curve3, stored_curves};
+    let helper = graph
+        .objects
+        .iter()
+        .position(|object| object.class_name == "VWallExtrusionHelper");
+    let Some(Ok(curves)) = helper.map(|helper| stored_curves(graph, helper)) else {
+        return false;
+    };
+    let [mut level, mut plumb] = [0, 0];
+    for curve in &curves {
+        let Curve3::Line { from, to } = curve else {
+            return false;
+        };
+        let [x, y, z]: [f64; 3] = std::array::from_fn(|axis| to[axis] - from[axis]);
+        if z.abs() <= 1e-9 {
+            level += 1;
+        } else if x.hypot(y) <= 1e-9 {
+            plumb += 1;
+        }
+    }
+    curves.len() == 4 && level == 2 && plumb == 2
+}
+
 /// A wall's location line, a level `GLine`, in feet.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WallLine {
     /// `m_origin`.
     pub origin: [f64; 3],
@@ -388,6 +412,13 @@ pub struct WallLine {
     /// is cut out of it and its profile isn't an edited one, which has an
     /// `ExtrusionGStep` in place of `BaseWallGStep`.
     pub rectangle: bool,
+    /// Whether the wall's own outline is a rectangle, whatever is cut out of it: besides
+    /// `RECTANGLE_STEPS` it has cuts alone, and an edited profile of four sides, level and
+    /// plumb (RE-613).
+    pub own_outline_rectangle: bool,
+    /// The other walls in each join that sets where an end or an edge of the wall is
+    /// (`VWallDriver.m_controlJoinsSet`); `None` where that isn't read.
+    pub joins: Option<Vec<Vec<u64>>>,
 }
 
 /// For each of `walls`, the location line `VWallDriver.m_pCrv` of its record
@@ -443,13 +474,35 @@ pub fn wall_location_lines(
             let name = object.class_name.as_str();
             !name.ends_with("GStep") || RECTANGLE_STEPS.contains(&name)
         });
+        let own_outline_rectangle = graph.objects.iter().all(|object| {
+            let name = object.class_name.as_str();
+            !name.ends_with("GStep")
+                || RECTANGLE_STEPS.contains(&name)
+                || CUT_STEPS.contains(&name)
+                || (name == "ExtrusionGStep" && sketched_rectangle(graph))
+        });
+        let id = record.identity.element_id;
+        let controls = graph
+            .objects
+            .iter()
+            .find(|object| object.class_name == "VWallDriver")
+            .and_then(|driver| driver.fields.get("m_controlJoinsSet"))
+            .and_then(Fv::as_array);
+        let others = |control: &Fv| -> Vec<u64> {
+            let members = crate::native_walls::join_members(control);
+            let walls = members.into_iter().map(|(wall, _)| wall);
+            walls.filter(|wall| *wall != id).collect()
+        };
+        let joins = controls.map(|controls| controls.iter().map(others).collect());
         let line = WallLine {
             origin,
             direction,
             ends,
             rectangle,
+            own_outline_rectangle,
+            joins,
         };
-        out.insert(record.identity.element_id, line);
+        out.insert(id, line);
         Ok(())
     })?;
     Ok(out)

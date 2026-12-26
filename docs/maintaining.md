@@ -475,7 +475,11 @@ accept is not caught, and the maintainers read a change to `src/` before it land
   release's own export does: `rst_basic`'s 102 framing members of stored usage 5,
   `IfcMember` `PURLIN` on its 2026 save where its 2024 and 2025 saves have `IfcBeam`
   (RE-507 §7). Each is still compared field by field, the count must be exact, and
-  the same CI step fails on any entry, change or count it does not hold. Any other body that differs from the 2025 save fails; a difference on a release
+  the same CI step fails on any entry, change or count it does not hold. Each entry
+  names the earlier save it is held to: RE-507 §8 writes the 102 so on the 2025 and
+  2027 saves too, so the 2025, 2026 and 2027 saves each move them against the 2024
+  save (the beams' reference in the bodies gate) and none against the 2025 save (the
+  readers gate's). Any other body that differs from the 2025 save fails; a difference on a release
   or sample not pinned is the maintainer's decision, not a new entry.
 - The output carries, for rac_advanced's ceiling 147534, floor 139803 and roof
   201262 and the other elements whose sketch holds an arc (`ARC_OWNERS`), the
@@ -977,7 +981,7 @@ and refuses it beside
 
 ```sh
 gh workflow run measure.yml --ref main -f ref=<branch or SHA> -f base=main -f nordic=true \
-  -f research_env="RVT_RESEARCH_RENDERED_ASSETS=1"
+  -f research_env="RVT_RESEARCH_RENDERED_ASSETS=0"
 ```
 
 ## Projected graphs (#1335)
@@ -993,17 +997,18 @@ added to its list, because a field left out reads as absent without an error.
 `probes/examples/probe_1335_projected_graphs.rs` imports the constants, decodes every
 record both ways and runs those functions on both graphs.
 
-A pass keeps the class plans of its decodes in a `native_parameters::PlanCache`, made
-once for each class instead of once for each record. The cache holds at most
-`PLAN_CACHE_COST` of plan cost (a unit for each field of a plan's chain and each field
-kept, and 8 for each entry) and empties itself or keeps nothing past it, so what a
-schema or a caller's field lists can make it hold is bounded, and since a decode with
-no plan makes its own, what it holds cannot change a graph. The same probe decodes
-every record through a shared cache and through one that holds almost nothing, and
-compares each with the decode that makes its own plans; it also prints the most a file
-makes the shared cache hold. That shows a shared cache equals a fresh one; that a decode
-without a cache equals the one before the cache existed rests on the exports' byte
-identity in Measure.
+A handle keeps the class plans of its decodes in one `native_class_plans::PlanCache`,
+made once for each class and shared by every pass over the file and every thread of a
+pass (#1829). What a projected decode keeps of a class is worked out once for each pass
+(`PlanCache::keeping`). Each table holds at most `PLAN_CACHE_COST` (a unit for each
+field of a plan's chain, and 8 for each entry), and what would take it past that isn't
+kept, so what a schema can make it hold is bounded, and since a decode with no plan
+makes its own, what it holds cannot change a graph. The same probe decodes every record
+through a shared cache and through one that holds almost nothing, and every 16th on
+eight threads at once through an empty one, and compares each with the decode that
+makes its own plans; it also prints what a file makes the shared cache hold. That shows
+a shared cache equals a fresh one; that a decode without a cache equals the one before
+the cache existed rests on the exports' byte identity in Measure.
 
 Run the probe (`-f probe=probe_1335_projected_graphs`) after any change to a list, to a
 reader or to the plan cache: it exits 1 where anything it compares differs.

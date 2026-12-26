@@ -27,11 +27,16 @@
 //! them cannot matter.
 
 use crate::native_saved_mesh::Primitive;
-use crate::vector_math::{cross, dot, sub};
-use std::collections::{HashMap, HashSet};
+use crate::vector_math::{cross, distance, dot, sub};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Points this close, feet, are one vertex.
 const WELD_FEET: f64 = 1e-6;
+
+/// How far apart, feet, two corners of a saved mesh may lie and be one: 0.03 mm. Revit saves
+/// them in single precision, and at an angle to the model's axes two faces can each round the
+/// corner they share its own way.
+const SHARED_CORNER_FEET: f64 = 1e-4;
 
 /// The cosine of the angle between the normals of two triangles of one face
 /// must be at least this for the face to be a plane.
@@ -99,6 +104,16 @@ pub(super) struct WallMeshQuantities {
     /// one of them and every face beyond the four a jamb of one of them, and
     /// its base is not attached.
     pub sides: Option<WallSideAreas>,
+    /// Whether it has a sloped face and a mitred end: Revit's export gives such a wall of one
+    /// layer a volume and no areas (RE-569).
+    pub sloped_and_mitred: bool,
+    /// Whether it has a level face between its foot and its top, at neither the head nor the sill
+    /// of an opening (RE-621).
+    pub notched: bool,
+    /// How long the mesh is along the wall's own axis and across it, feet.
+    pub plan_feet: [f64; 2],
+    /// The area of its level faces at its top or at its base, whichever is more, square feet.
+    pub plan_area: f64,
     /// The vertical span of the mesh, from its lowest corner to its highest,
     /// feet. It is the `Height` Revit's export writes, to the single
     /// precision of the saved corners, which is too coarse to write (RE-388),
@@ -111,7 +126,9 @@ pub(super) struct WallMeshQuantities {
 pub(super) struct WallSideAreas {
     /// The area of the largest vertical face, its holes taken out.
     pub net: f64,
-    /// The area inside the outer loop of the wall's sides, where both agree.
+    /// The same with its holes: where no vertical face has one it's the same area (RE-569), and
+    /// else the area inside the outer loop of the wall's two sides, where both agree and the wall
+    /// has no recess (RE-620).
     pub gross: Option<f64>,
 }
 
@@ -125,6 +142,13 @@ struct Side {
     net: f64,
     gross: f64,
     normal: [f64; 2],
+}
+
+impl Side {
+    /// The cosine of the angle between its normal and `other`'s.
+    fn cosine(&self, other: &Side) -> f64 {
+        self.normal[0] * other.normal[0] + self.normal[1] * other.normal[1]
+    }
 }
 
 /// The triangles of `primitive` wound as its normals point, with none that has
@@ -249,11 +273,60 @@ fn outer_loop_area(triangles: &[Triangle], n: [f64; 2]) -> f64 {
     if outer == 0.0 { f64::NAN } else { outer }
 }
 
+/// A closed piece of a surface: the volume it holds, cubic feet, below 0 where it's wound
+/// inwards, and the two ends of its box.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ClosedPiece {
+    pub volume: f64,
+    pub low: [f64; 3],
+    pub high: [f64; 3],
+}
+
 /// The volume, cubic feet, of the closed surface `triangles` make, wound one
-/// way with their corners welded and in one piece, or none: an edge no other
-/// triangle shares, one three share, two triangles that wind the same way
-/// along an edge, two or more pieces, or no volume at all.
+/// way with their corners welded and in one piece, or none: no [`closed_pieces`],
+/// two or more pieces, or no volume at all.
 pub(super) fn one_piece_volume(triangles: &[Triangle]) -> Option<f64> {
+    let volume = match closed_pieces(triangles)?.as_slice() {
+        [piece] => piece.volume.abs(),
+        _ => return None,
+    };
+    (volume.is_finite() && volume > 0.0).then_some(volume)
+}
+
+/// `triangles` as they are where their surface is closed, and else with each corner that
+/// lies within [`SHARED_CORNER_FEET`] of an earlier one moved onto it (RE-593).
+pub(super) fn with_shared_corners(triangles: Vec<Triangle>) -> Vec<Triangle> {
+    if closed_pieces(&triangles).is_some() {
+        return triangles;
+    }
+    let mut held: HashMap<[i64; 3], Vec<[f64; 3]>> = HashMap::new();
+    let mut shared = |p: [f64; 3]| {
+        let [x, y, z] = p.map(|x| (x / SHARED_CORNER_FEET).floor() as i64);
+        let near = (0..27).find_map(|i| {
+            // A corner of a hostile file can be in the last cell there is.
+            let beside = [(x, i % 3), (y, i / 3 % 3), (z, i / 9)]
+                .map(|(cell, step)| cell.saturating_add(step - 1));
+            let corners = held.get(&beside)?;
+            corners
+                .iter()
+                .find(|q| distance(**q, p) <= SHARED_CORNER_FEET)
+                .copied()
+        });
+        near.unwrap_or_else(|| {
+            held.entry([x, y, z]).or_default().push(p);
+            p
+        })
+    };
+    triangles
+        .into_iter()
+        .map(|(a, b, c)| (shared(a), shared(b), shared(c)))
+        .collect()
+}
+
+/// The closed pieces of the surface `triangles` make, wound one way with their corners
+/// welded, or none: an edge no other triangle shares, one three share, or two triangles
+/// that wind the same way along an edge.
+pub(super) fn closed_pieces(triangles: &[Triangle]) -> Option<Vec<ClosedPiece>> {
     let mut ids: HashMap<[i64; 3], usize> = HashMap::new();
     let mut centre = [0.0; 3];
     let mut count = 0.0;
@@ -283,20 +356,16 @@ pub(super) fn one_piece_volume(triangles: &[Triangle]) -> Option<f64> {
         }
         i
     }
+    let whole = |[ia, ib, ic]: [usize; 3]| ia != ib && ib != ic && ic != ia;
     let mut edges: HashMap<(usize, usize), u32> = HashMap::new();
-    let mut sum = 0.0;
-    for ((a, b, c), [ia, ib, ic]) in triangles.iter().zip(&corners) {
-        if ia == ib || ib == ic || ic == ia {
-            continue;
-        }
-        for edge in [(*ia, *ib), (*ib, *ic), (*ic, *ia)] {
+    for &[ia, ib, ic] in corners.iter().filter(|id| whole(**id)) {
+        for edge in [(ia, ib), (ib, ic), (ic, ia)] {
             *edges.entry(edge).or_insert(0) += 1;
             let (ra, rb) = (find(&mut parent, edge.0), find(&mut parent, edge.1));
             if ra != rb {
                 parent[ra] = rb;
             }
         }
-        sum += dot(sub(*a, centre), cross(sub(*b, centre), sub(*c, centre)));
     }
     if edges.is_empty()
         || edges
@@ -305,13 +374,31 @@ pub(super) fn one_piece_volume(triangles: &[Triangle]) -> Option<f64> {
     {
         return None;
     }
-    let used: HashSet<usize> = edges.keys().flat_map(|&(a, b)| [a, b]).collect();
-    let roots: HashSet<usize> = used.iter().map(|&i| find(&mut parent, i)).collect();
-    if roots.len() != 1 {
-        return None;
+    let mut pieces: BTreeMap<usize, ClosedPiece> = BTreeMap::new();
+    for ((a, b, c), id) in triangles.iter().zip(&corners) {
+        if !whole(*id) {
+            continue;
+        }
+        let piece = pieces
+            .entry(find(&mut parent, id[0]))
+            .or_insert(ClosedPiece {
+                volume: 0.0,
+                low: *a,
+                high: *a,
+            });
+        piece.volume += dot(sub(*a, centre), cross(sub(*b, centre), sub(*c, centre)));
+        for p in [a, b, c] {
+            for (axis, &x) in p.iter().enumerate() {
+                piece.low[axis] = piece.low[axis].min(x);
+                piece.high[axis] = piece.high[axis].max(x);
+            }
+        }
     }
-    let volume = sum.abs() / 6.0;
-    (volume.is_finite() && volume > 0.0).then_some(volume)
+    let mut pieces: Vec<ClosedPiece> = pieces.into_values().collect();
+    for piece in &mut pieces {
+        piece.volume /= 6.0;
+    }
+    Some(pieces)
 }
 
 /// The gross side area of the wall whose two largest vertical faces are
@@ -324,6 +411,23 @@ fn agreeing_gross(first: &Side, second: &Side) -> Option<f64> {
         .then_some(a.max(b))
 }
 
+/// How far a horizontal face may lie from a wall's top or base and be at it, feet.
+const SAME_PLANE_FEET: f64 = 1e-3;
+
+/// How far the cosine between two faces may be from 0 or 1 for them to stand square or parallel.
+const SQUARE_COSINE: f64 = 1e-3;
+
+/// Whether a vertical face stands neither along the wall nor square to it, as a mitred end does.
+fn mitred(sides: &[Side]) -> bool {
+    let largest = sides.iter().max_by(|x, y| x.net.total_cmp(&y.net));
+    largest.is_some_and(|largest| {
+        sides
+            .iter()
+            .map(|side| side.cosine(largest).abs())
+            .any(|cosine| cosine > SQUARE_COSINE && cosine < 1.0 - SQUARE_COSINE)
+    })
+}
+
 /// The areas of the wall whose vertical faces are `sides`, or none where it has
 /// more than [`MAX_VERTICAL_FACES`] or none.
 fn side_areas(sides: &mut [Side]) -> Option<WallSideAreas> {
@@ -333,17 +437,42 @@ fn side_areas(sides: &mut [Side]) -> Option<WallSideAreas> {
     largest_side_areas(sides)
 }
 
+/// Whether a vertical face has a hole, or loops that aren't read.
+fn holes(sides: &[Side]) -> bool {
+    !sides
+        .iter()
+        .all(|side| (side.gross - side.net).abs() <= SIDES_AGREE * side.net)
+}
+
+/// Whether a third vertical face stands parallel to the largest, as the back of a recess does.
+/// Some of Revit's exporters, 24.0 to 24.2.0 among them, take the gross area of one face. Others,
+/// before and after them, add up those of all the faces that look the same way, so they count a
+/// recess twice (RE-620).
+fn recessed(sides: &[Side]) -> bool {
+    let parallel = |largest: &Side| {
+        let along = |side: &&Side| side.cosine(largest).abs() > 1.0 - SQUARE_COSINE;
+        sides.iter().filter(along).count()
+    };
+    sides.first().is_some_and(|largest| parallel(largest) > 2)
+}
+
 /// The areas of the wall whose vertical faces are `sides`: its largest face
-/// less its holes, and the area inside the outer loops of its two largest where
-/// they face opposite ways and agree on it.
+/// less its holes, and with them ([`WallSideAreas::gross`]).
 fn largest_side_areas(sides: &mut [Side]) -> Option<WallSideAreas> {
     sides.sort_by(|x, y| y.net.total_cmp(&x.net));
     let largest = sides.first()?;
+    let gross = if !holes(sides) {
+        Some(largest.net)
+    } else if recessed(sides) {
+        None
+    } else {
+        sides
+            .get(1)
+            .and_then(|second| agreeing_gross(largest, second))
+    };
     Some(WallSideAreas {
         net: largest.net,
-        gross: sides
-            .get(1)
-            .and_then(|second| agreeing_gross(largest, second)),
+        gross,
     })
 }
 
@@ -366,6 +495,8 @@ pub(super) fn wall_mesh_quantities(
     // whether any face is sloped.
     let mut horizontal: Vec<(f64, [f64; 2], [f64; 2])> = Vec::new();
     let mut vertical: Vec<([f64; 2], [f64; 2], [f64; 2])> = Vec::new();
+    // RE-569: the height and the area of each horizontal face.
+    let mut level: Vec<(f64, f64)> = Vec::new();
     let mut sloped = false;
     for primitive in primitives {
         let triangles = oriented(primitive)?;
@@ -399,6 +530,7 @@ pub(super) fn wall_mesh_quantities(
                     .map(|point| [point[0], point[1]]),
             );
             horizontal.push((height, along, left));
+            level.push((height, triangles.iter().map(area).sum()));
         } else {
             sloped = true;
         }
@@ -420,9 +552,22 @@ pub(super) fn wall_mesh_quantities(
     {
         found = largest_side_areas(&mut sides);
     }
+    let corners = every.iter().flat_map(|&(a, b, c)| [a, b, c]);
+    let (along, left) = plan_ranges(frame, corners.map(|point| [point[0], point[1]]));
+    let end_area = |end: f64| -> f64 {
+        level
+            .iter()
+            .filter(|(height, _)| (height - end).abs() <= SAME_PLANE_FEET)
+            .map(|(_, area)| area)
+            .sum()
+    };
     Some(WallMeshQuantities {
         net_volume,
         sides: found,
+        sloped_and_mitred: sloped && mitred(&sides),
+        notched: notched(horizontal.iter().map(|face| face.0), openings, low, high),
+        plan_feet: [along[1] - along[0], left[1] - left[0]],
+        plan_area: end_area(low).max(end_area(high)),
         height_feet: high - low,
     })
 }
@@ -461,9 +606,9 @@ fn covers(outer: [f64; 2], inner: [f64; 2]) -> bool {
 
 /// Whether the wall whose mesh has the horizontal faces `horizontal`, each its
 /// height and its extent along the wall and to its left, and no sloped face is a
-/// vertical prism less `openings`, each an opening cut in it: every such face strictly between `low` and `high` (the mesh's lowest
-/// and highest point) is the top or the bottom of an opening that spans it along
-/// the wall and across it.
+/// vertical prism less `openings`, each an opening cut in it: every such face strictly
+/// between `low` and `high` (the mesh's lowest and highest point) is the top or the
+/// bottom of an opening that spans it along the wall and across it.
 fn prism_less_openings(
     horizontal: &[(f64, [f64; 2], [f64; 2])],
     sloped: bool,
@@ -488,6 +633,22 @@ fn prism_less_openings(
                     && ((up[0] - height).abs() <= OPENING_TOLERANCE_FEET
                         || (up[1] - height).abs() <= OPENING_TOLERANCE_FEET)
             })
+    })
+}
+
+/// Whether one of the level faces at `heights` lies between `low` and `high`, the foot and the top
+/// of the wall, at neither the head nor the sill of one of `openings`. A face can go on past the
+/// opening: Revit takes away the stub of wall between one and a joined wall.
+fn notched(
+    mut heights: impl Iterator<Item = f64>,
+    openings: &[OpeningBox],
+    low: f64,
+    high: f64,
+) -> bool {
+    let at = |height: f64, end: f64| (height - end).abs() <= OPENING_TOLERANCE_FEET;
+    heights.any(|height| {
+        let mut ends = openings.iter().flat_map(|opening| opening.heights);
+        !at(height, low) && !at(height, high) && !ends.any(|end| at(height, end))
     })
 }
 
@@ -538,6 +699,7 @@ mod tests {
             triangles: vec![[0, 1, 2], [0, 2, 3]],
             hidden: false,
             filtered: false,
+            regions: Vec::new(),
         }
     }
 
@@ -681,6 +843,7 @@ mod tests {
             triangles,
             hidden: false,
             filtered: false,
+            regions: Vec::new(),
         };
         let triangles = oriented(&face).unwrap();
         let net: f64 = triangles.iter().map(area).sum();

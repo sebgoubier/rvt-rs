@@ -142,8 +142,8 @@
 //!   not claimed, only that they precede the elevation at a fixed
 //!   distance on every accepted entry.
 //! - A level with no accepted block is *not* emitted with a guessed
-//!   elevation; the recovery is all-or-nothing per file at the
-//!   caller's gate (see [`recovered_levels_are_a_storey_set`]).
+//!   elevation; the recovery is all-or-nothing per file (see
+//!   [`scan_partition_levels`]).
 
 use crate::le_bytes;
 use crate::partition_element_records::find_subslice;
@@ -438,28 +438,10 @@ pub fn find_level_records_with(
 ) -> Vec<PartitionLevelRecord> {
     use crate::partition_element_records as per;
     let needle = (OST_LEVELS as u64).to_le_bytes();
-    let mut out = Vec::new();
-    let mut cursor = 0usize;
-    while cursor + needle.len() <= buf.len() {
-        let Some(found) = find_subslice(&buf[cursor..], &needle) else {
-            break;
-        };
-        let hit = cursor + found;
-        if hit >= per::CATEGORY_OFFSET {
-            if let Some(record) = decode_record_at_with(
-                stream,
-                buf,
-                hit - per::CATEGORY_OFFSET,
-                declared_ids,
-                marker,
-                chain,
-            ) {
-                out.push(record);
-            }
-        }
-        cursor = hit + 1;
-    }
-    out
+    crate::cores::find_each(buf, &needle, |hit| {
+        let at = hit.checked_sub(per::CATEGORY_OFFSET)?;
+        decode_record_at_with(stream, buf, at, declared_ids, marker, chain)
+    })
 }
 
 /// A name/elevation block found in one inflated stream, before any
@@ -671,29 +653,10 @@ fn find_name_blocks_sized(
     run_len: usize,
 ) -> Vec<NameElevationBlock> {
     // Each run of `0xff` at least `run_len` long, decoded at the run's
-    // first byte. The search jumps to the next such run rather than
-    // stepping every byte; walking back from the hit finds where the run
-    // starts, never before the previous run's end.
-    let mut out = Vec::new();
-    let run = vec![0xffu8; run_len];
-    let finder = memchr::memmem::Finder::new(&run);
-    let mut index = 0usize;
-    while let Some(found) = finder.find(&buf[index..]) {
-        let mut run_start = index + found;
-        while run_start > index && buf[run_start - 1] == 0xff {
-            run_start -= 1;
-        }
-        index = run_start;
-        while index < buf.len() && buf[index] == 0xff {
-            index += 1;
-        }
-        if let Some(block) =
-            decode_name_block(buf, run_start, declared_ids, marker, id_len, run_len)
-        {
-            out.push(block);
-        }
-    }
-    out
+    // first byte.
+    crate::cores::runs_each(buf, 0xff, run_len, |start| {
+        decode_name_block(buf, start, declared_ids, marker, id_len, run_len)
+    })
 }
 
 /// The Levels of `level_ids` whose name block names an owner: the
@@ -776,28 +739,8 @@ pub fn levels_from_records_and_blocks(
     out
 }
 
-/// Whether a recovered level list is usable as a storey set.
-///
-/// Fail closed: at least one level, one block per Level, and no two
-/// building-storey levels sharing an elevation. A partial recovery is not
-/// silently emitted as a smaller building. A single Level passes here;
-/// [`scan_partition_levels`] keeps it on Revit 2024 to 2027 only
-/// when the broader [`scan_partition_level_ids`] finds no other Level
-/// either, as on a one-storey project (R2025 `01_Walls`, whose Revit export
-/// has that one storey). On 2015 to 2023 it keeps a single Level only when
-/// the file's native `Level` records are that Level alone (RE-440): Revit
-/// 2023 `Revit_IFC5_Einhoven.rvt` holds one, `Level 1`, and the "walls at
-/// two or more base elevations" that once argued for a missed Level were
-/// its curtain wall's panels and grid lines, not walls.
-///
-/// A Level that is not a building storey may share a storey's elevation
-/// (#746: BIM4LCA `Housing_Timber_*` has the reference level
-/// `Bet 1-lattia` at `Level_01`'s 170.6037 ft), so only storeys are
-/// held to distinct elevations.
-pub fn recovered_levels_are_a_storey_set(
-    records: &[PartitionLevelRecord],
-    levels: &[PartitionLevel],
-) -> bool {
+/// Whether `levels` holds one entry for each Level of `records`, and any at all.
+fn every_level_is_recovered(records: &[PartitionLevelRecord], levels: &[PartitionLevel]) -> bool {
     // Distinct Levels: a Level can be written in more than one partition
     // (RE-107: modelo_bim holds Level 338608 twice).
     let level_records = records
@@ -806,13 +749,18 @@ pub fn recovered_levels_are_a_storey_set(
         .map(|record| record.element_id)
         .collect::<BTreeSet<u32>>()
         .len();
-    if levels.is_empty() || levels.len() != level_records {
-        return false;
-    }
+    !levels.is_empty() && levels.len() == level_records
+}
+
+/// Whether every building story of `levels` has an elevation of its own.
+///
+/// A Level that is not one may share a storey's elevation (#746: BIM4LCA
+/// `Housing_Timber_*` has the reference level `Bet 1-lattia` at `Level_01`'s
+/// 170.6037 ft), so only storeys are held to it.
+fn no_storeys_share_an_elevation(levels: &[PartitionLevel]) -> bool {
     let mut seen: BTreeSet<u64> = BTreeSet::new();
     levels
         .iter()
-        // A non-storey Level may sit at a storey's elevation (#746).
         .filter(|level| level.building_story != Some(false))
         .all(|level| seen.insert(level.elevation_feet.to_bits()))
 }
@@ -931,7 +879,7 @@ fn find_level_records_32(
     let mut spans: Option<Vec<crate::partition_element_records_2023::RecordSpan>> = None;
     let mut block_ids: Option<BTreeSet<u32>> = None;
     let mut out = Vec::new();
-    for category in memchr::memmem::find_iter(buf, &needle) {
+    for category in crate::cores::places(buf, &needle) {
         let Some(id_at) = category.checked_sub(ID_BEFORE_CATEGORY_2023) else {
             continue;
         };
@@ -1113,9 +1061,19 @@ fn level_records(
 
 /// Scan every `Partitions/*` stream for Revit `Level` elements.
 ///
-/// Returns an empty vector for unsupported releases, and an empty
-/// vector when the recovery does not satisfy
-/// [`recovered_levels_are_a_storey_set`] (fail closed).
+/// Returns an empty vector for unsupported releases, and an empty vector where
+/// what is recovered is not usable as a storey set (fail closed): a Level
+/// without a block, or two building stories at one elevation that the file's
+/// native `Level` records do not confirm (RE-592). A partial recovery is not
+/// silently emitted as a smaller building.
+///
+/// A single Level is kept on Revit 2024 to 2027 only when the broader
+/// [`scan_partition_level_ids`] finds no other Level either, as on a one-storey
+/// project (R2025 `01_Walls`, whose Revit export has that one storey). On 2015
+/// to 2023 it is kept only when the file's native `Level` records are that Level
+/// alone (RE-440): Revit 2023 `Revit_IFC5_Einhoven.rvt` holds one, `Level 1`,
+/// and the "walls at two or more base elevations" that once argued for a missed
+/// Level were its curtain wall's panels and grid lines, not walls.
 pub fn scan_partition_levels(
     rf: &mut RevitFile,
     revit_version: u32,
@@ -1198,7 +1156,13 @@ pub fn scan_partition_levels(
         .filter(|record| !owned.contains(&record.element_id))
         .collect();
     let levels = levels_from_records_and_blocks(&records, blocks);
-    if !recovered_levels_are_a_storey_set(&records, &levels) {
+    if !every_level_is_recovered(&records, &levels) {
+        return Ok(Vec::new());
+    }
+    // Two building stories at one elevation can be a block read in the wrong
+    // place, or what the project holds. Then each Level's own record says the
+    // same of it (RE-592).
+    if !no_storeys_share_an_elevation(&levels) && !native_levels_agree(rf, &levels) {
         return Ok(Vec::new());
     }
     // One Level is the storey set only when no other Level is in the file: a
@@ -1260,6 +1224,69 @@ fn native_level_ids(rf: &mut RevitFile) -> Option<BTreeSet<u64>> {
     Some(ids)
 }
 
+/// How far the elevation of a Level's block may be from the plane of its native
+/// record, in feet: both are the same double in every file read.
+const NATIVE_LEVEL_ELEVATION_EPS_FEET: f64 = 1e-6;
+
+/// What [`native_levels_agree`] reads of a `Level` record, `m_id` for the check
+/// of the record against its identity.
+const NATIVE_LEVEL_FIELDS: &[&str] = &["m_id", "m_text", "m_isBuildingStory", "m_origin"];
+
+/// Whether the native record of each of `levels` holds the name, the elevation
+/// and the Building Story setting read for it (RE-592): `Level.m_text`, the height
+/// of the one plane it draws, and `m_isBuildingStory`. False where a record is not
+/// read.
+fn native_levels_agree(rf: &mut RevitFile, levels: &[PartitionLevel]) -> bool {
+    use crate::native_document::{NATIVE_RELEASES, Options, extract_graphs};
+    let options = Options {
+        selected_ids: levels
+            .iter()
+            .map(|level| u64::from(level.element_id))
+            .collect(),
+        graph_fields: Some(|class| (class == "Level").then_some(NATIVE_LEVEL_FIELDS)),
+        releases: NATIVE_RELEASES,
+        ..Options::default()
+    };
+    let mut agree: BTreeSet<u32> = BTreeSet::new();
+    let read = extract_graphs(rf, &options, |record| {
+        let id = record.identity.element_id;
+        let level = levels
+            .iter()
+            .find(|level| u64::from(level.element_id) == id);
+        let (Some(level), Some(graph)) = (level, record.graph.as_ref()) else {
+            return Ok(());
+        };
+        let Some(root) = graph.objects.first() else {
+            return Ok(());
+        };
+        let mut heights = graph
+            .objects
+            .iter()
+            .filter(|object| object.class_name == "Plane")
+            .map(|plane| plane.fields.pointer("/m_origin/2").and_then(|z| z.as_f64()))
+            .peekable();
+        let at_its_height = heights.peek().is_some()
+            && heights.all(|z| {
+                z.is_some_and(|z| {
+                    (z - level.elevation_feet).abs() <= NATIVE_LEVEL_ELEVATION_EPS_FEET
+                })
+            });
+        if record.class_name.as_deref() == Some("Level")
+            && root.fields.get("m_text").and_then(|text| text.as_str()) == Some(level.name.as_str())
+            && root
+                .fields
+                .get("m_isBuildingStory")
+                .and_then(|story| story.as_bool())
+                == Some(level.building_story != Some(false))
+            && at_its_height
+        {
+            agree.insert(level.element_id);
+        }
+        Ok(())
+    });
+    read.is_ok() && agree.len() == levels.len()
+}
+
 /// The reader name of the value source of a Level's name, elevation and
 /// Building Story setting: its newest block (#1368).
 pub const LEVEL_BLOCK_READER: &str = "level_block";
@@ -1279,19 +1306,14 @@ pub fn scan_level_objects(
             continue;
         };
         let buf = inflated.bytes();
-        for at in memchr::memmem::find_iter(buf, &[1u8, 0, 0, 0]) {
-            let (Some(id), Some(level)) = (
-                le_bytes::u64_at(buf, at + 4),
-                le_bytes::u64_at(buf, at + 12),
-            ) else {
-                continue;
-            };
-            let (Ok(id), Ok(level)) = (u32::try_from(id), u32::try_from(level)) else {
-                continue;
-            };
-            if !declared.contains(&id) || level_ids.contains(&id) || !level_ids.contains(&level) {
-                continue;
-            }
+        let named = crate::cores::find_each(buf, &[1u8, 0, 0, 0], |at| {
+            let id = u32::try_from(le_bytes::u64_at(buf, at + 4)?).ok()?;
+            let level = u32::try_from(le_bytes::u64_at(buf, at + 12)?).ok()?;
+            let wanted =
+                level_ids.contains(&level) && !level_ids.contains(&id) && declared.contains(&id);
+            wanted.then_some((id, level))
+        });
+        for (id, level) in named {
             let held = found.entry(id).or_insert(Some(level));
             if *held != Some(level) {
                 *held = None;

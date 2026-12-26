@@ -98,7 +98,8 @@ fn data_confirmed_wall(
 /// `IsElementExternal` gives a family instance with no parameter and no type
 /// Function its host's value (CLEANROOM.md source 5; RE-193, RE-269): the
 /// curtain wall's own parameter or type Function, not the value of the property
-/// set parameter that wall's `Pset_CurtainWallCommon` is written from. Nothing
+/// set parameter that wall's `Pset_CurtainWallCommon` is written from. A part of
+/// a roof of sloped glazing is external (RE-571). Nothing
 /// for a part with no curtain wall or a curtain wall with no value; and a part
 /// that names two or more and has none of them as its wall (#1865) takes the
 /// value all of them have, where they have one and agree.
@@ -107,6 +108,13 @@ pub(super) fn attach_curtain_member_is_external(
     walls: &[DecodedElement],
     products: &mut [DecodedElement],
 ) {
+    let glazed_roofs = products
+        .iter()
+        .filter(|element| {
+            let mut fields = element.fields.iter();
+            fields.any(|(name, _)| name == GLAZED_ROOF_FIELD)
+        })
+        .filter_map(|roof| Some((roof.id?, true)));
     let external: BTreeMap<u32, bool> = walls
         .iter()
         .filter(|wall| wall.class == CURTAIN_WALL_CLASS)
@@ -117,6 +125,7 @@ pub(super) fn attach_curtain_member_is_external(
             })?;
             Some((wall.id?, value))
         })
+        .chain(glazed_roofs)
         .collect();
     for part in products.iter_mut() {
         if !CURTAIN_WALL_PART_CLASSES.contains(&part.class.as_str())
@@ -184,8 +193,12 @@ pub(super) fn attach_mullion_plain_hosts(rf: &mut RevitFile, products: &mut [Dec
         })
         .collect();
     rf.remember_mullion_axes(axes);
-    let Ok(found) = crate::native_mullion_hosts::mullion_hosts(rf, &mullions) else {
-        return;
+    let found = match crate::native_mullion_hosts::mullion_hosts(rf, &mullions) {
+        Ok(found) => found,
+        Err(error) => {
+            rf.note_mullion_host_error(mullions.len(), error.to_string());
+            return;
+        }
     };
     let mut groups: BTreeMap<u64, Vec<MullionBox>> = BTreeMap::new();
     for element in products.iter() {
@@ -237,13 +250,37 @@ pub(super) fn attach_mullion_plain_hosts(rf: &mut RevitFile, products: &mut [Dec
     }
 }
 
-/// Whether `element` is a curtain panel of the [`EMPTY_PANEL_FAMILY_NAME`]
-/// family.
-pub(super) fn is_empty_curtain_panel(element: &DecodedElement) -> bool {
+/// Whether `element` is a curtain panel that fills its grid cell with nothing:
+/// its type is one of `empty_types` ([`crate::native_instance_types::empty_panel_types`],
+/// RE-580), or of the [`EMPTY_PANEL_FAMILY_NAME`] family.
+pub(super) fn is_empty_curtain_panel(
+    element: &DecodedElement,
+    empty_types: &BTreeSet<u32>,
+) -> bool {
     element.class == "CurtainWallPanel"
-        && element.fields.iter().any(|(name, value)| {
-            matches!(value, InstanceField::String(family) if name == FAMILY_NAME_FIELD && family == EMPTY_PANEL_FAMILY_NAME)
+        && element.fields.iter().any(|(name, value)| match value {
+            InstanceField::String(family) => {
+                name == FAMILY_NAME_FIELD && family == EMPTY_PANEL_FAMILY_NAME
+            }
+            InstanceField::ElementId { id, .. } => {
+                name == TYPE_ID_FIELD && empty_types.contains(id)
+            }
+            _ => false,
         })
+}
+
+/// Give each curtain panel that is a wall ([`CURTAIN_PANEL_WALL_FIELD`]) the class it exports by
+/// (RE-72).
+pub(super) fn name_panel_walls(products: &mut [DecodedElement]) {
+    for product in products {
+        if product.class == "CurtainWallPanel"
+            && product.fields.iter().any(|(name, value)| {
+                name == CURTAIN_PANEL_WALL_FIELD && matches!(value, InstanceField::Bool(true))
+            })
+        {
+            product.class = CURTAIN_PANEL_WALL_CLASS.into();
+        }
+    }
 }
 
 /// The releases on which a curtain panel that is the host panel of another
@@ -328,7 +365,7 @@ pub(super) fn without_host_panels(
 /// would contradict the name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EmptyCurtainPanels {
-    /// Placed panels of the [`EMPTY_PANEL_FAMILY_NAME`] family.
+    /// Placed panels whose type is empty.
     pub count: usize,
     /// The same panels, in ElementId order, each with the frame it was read
     /// from.
@@ -337,9 +374,9 @@ pub struct EmptyCurtainPanels {
     pub types_with_material: BTreeSet<u32>,
 }
 
-/// Count the placed curtain panels of the [`EMPTY_PANEL_FAMILY_NAME`]
-/// family, the ones recovery leaves out, through the same name-entry type
-/// and family join ([`crate::partition_names::resolve_type`],
+/// Count the placed curtain panels that recovery leaves out as empty on Revit
+/// 2024 to 2027 (`is_empty_curtain_panel`), through the same name-entry type and
+/// family join ([`crate::partition_names::resolve_type`],
 /// [`crate::partition_names::resolve_family`]).
 pub fn scan_empty_curtain_panels(
     rf: &mut RevitFile,
@@ -360,7 +397,8 @@ pub fn scan_empty_curtain_panels(
         .filter(|(_, entry)| entry.name == EMPTY_PANEL_FAMILY_NAME)
         .map(|(id, _)| *id)
         .collect();
-    if empty_families.is_empty() {
+    let empty_types = rf.memoised_empty_panel_types();
+    if empty_families.is_empty() && empty_types.is_empty() {
         return Ok(out);
     }
     let records =
@@ -381,8 +419,9 @@ pub fn scan_empty_curtain_panels(
         ) else {
             continue;
         };
-        if crate::partition_names::resolve_family(&names, type_id)
-            .is_some_and(|family| empty_families.contains(&family))
+        if empty_types.contains(&type_id)
+            || crate::partition_names::resolve_family(&names, type_id)
+                .is_some_and(|family| empty_families.contains(&family))
         {
             panels.insert(record.element_id, record);
             types.insert(type_id);
@@ -769,7 +808,9 @@ pub(super) fn attach_curtain_walls(
 
 /// Give each curtain mullion and panel its type and family (RE-367), on a 32-bit
 /// release, where a name entry holds no category for
-/// [`crate::partition_names::resolve_type`] to test.
+/// [`crate::partition_names::resolve_type`] to test. One whose own record names
+/// them has them already ([`crate::native_instance_types`], RE-578); this is for
+/// the others.
 ///
 /// The type is the one id in its reference list that has a name entry and is
 /// no element's record, in `references`. The family is the id its type's data
@@ -781,6 +822,16 @@ pub(super) fn attach_curtain_part_types_32(
     references: &BTreeMap<u32, Vec<u64>>,
     products: &mut [DecodedElement],
 ) {
+    let is_part = |element: &DecodedElement| {
+        CURTAIN_WALL_PART_CLASSES.contains(&element.class.as_str())
+            && !element
+                .fields
+                .iter()
+                .any(|(name, _)| name == TYPE_NAME_FIELD)
+    };
+    if !products.iter().any(is_part) {
+        return;
+    }
     let Ok(table) = crate::elem_table::parse_records(rf) else {
         return;
     };
@@ -798,8 +849,6 @@ pub(super) fn attach_curtain_part_types_32(
         let type_id = named.next()?;
         named.next().is_none().then_some(type_id)
     };
-    let is_part =
-        |element: &DecodedElement| CURTAIN_WALL_PART_CLASSES.contains(&element.class.as_str());
     let types: BTreeSet<u32> = products
         .iter()
         .filter(|element| is_part(element))

@@ -50,6 +50,14 @@ pub struct StoredPlace {
     pub room: Option<u32>,
     /// The Level it's on (`m_assocLevelId`), RE-553. `None` for one that's on none.
     pub level: Option<u32>,
+    /// The Schedule Level of a family instance on a work plane (`m_scheduleOnlyLevelId`), RE-598.
+    pub schedule_level: Option<u32>,
+    /// Whether it's a family instance based on a work plane (`m_workPlaneBased`), RE-598.
+    pub on_work_plane: bool,
+    /// What a family instance is placed on (`m_hostId`), such as a sketch plane.
+    pub host: Option<u32>,
+    /// The family instance it's nested in (`m_superInstanceId`), RE-598.
+    pub owner: Option<u32>,
 }
 
 /// Where each of `elements` is by its own record, by ElementId. One whose record isn't read is
@@ -63,7 +71,16 @@ pub fn stored_places(
         return Ok(found);
     }
     let options = options(elements.clone(), |_| {
-        Some(&["m_id", "m_assocLevelId", "m_idRoom", "m_idSpace"])
+        Some(&[
+            "m_id",
+            "m_assocLevelId",
+            "m_idRoom",
+            "m_idSpace",
+            "m_scheduleOnlyLevelId",
+            "m_workPlaneBased",
+            "m_hostId",
+            "m_superInstanceId",
+        ])
     });
     extract_graphs(rf, &options, |record| {
         let Some(graph) = &record.graph else {
@@ -77,15 +94,44 @@ pub fn stored_places(
                 named(&object.fields, "m_idRoom").or(named(&object.fields, "m_idSpace"))
             });
         let own = graph.objects.first();
-        let level = own.and_then(|own| named(&own.fields, "m_assocLevelId"));
         let id = |id: Option<u64>| id.and_then(|id| u32::try_from(id).ok());
+        let own_id = |name: &str| id(own.and_then(|own| named(&own.fields, name)));
         found.insert(
             record.identity.element_id,
             StoredPlace {
                 room: id(room),
-                level: id(level),
+                level: own_id("m_assocLevelId"),
+                schedule_level: own_id("m_scheduleOnlyLevelId"),
+                on_work_plane: own
+                    .and_then(|own| own.fields.get("m_workPlaneBased")?.as_bool())
+                    .unwrap_or(false),
+                host: own_id("m_hostId"),
+                owner: own_id("m_superInstanceId"),
             },
         );
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+/// What each of the sketch planes `planes` lies on where that's a datum, such as a Level, by
+/// ElementId. One on the face of an element, or whose record isn't read, is left out.
+pub fn datums_of_planes(
+    rf: &mut RevitFile,
+    planes: &BTreeSet<u64>,
+) -> anyhow::Result<BTreeMap<u32, u32>> {
+    let mut found = BTreeMap::new();
+    if planes.is_empty() {
+        return Ok(found);
+    }
+    let options = options(planes.clone(), |_| Some(&["m_id", "m_datumPlaneId"]));
+    extract_graphs(rf, &options, |record| {
+        let datum = object(&record, "OnDatumPlaneRef").and_then(|on| named(on, "m_datumPlaneId"));
+        let plane = u32::try_from(record.identity.element_id).ok();
+        let datum = datum.and_then(|id| u32::try_from(id).ok());
+        if let (Some(plane), Some(datum)) = (plane, datum) {
+            found.insert(plane, datum);
+        }
         Ok(())
     })?;
     Ok(found)
@@ -321,33 +367,9 @@ impl RoomSolid {
         }
     }
 
-    /// Whether `point` is less than `near` feet over a floor laid on the room's Level: the first
-    /// face of the solid under it, where that isn't as low as the solid goes.
-    pub fn is_just_over_a_laid_floor(&self, point: [f64; 3], near: f64) -> bool {
-        let [x, y, z] = point;
-        let height_under = |[a, b, c]: &[[f64; 3]; 3]| {
-            let turn = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1]);
-            if turn == 0.0 {
-                return None;
-            }
-            let u = ((b[1] - c[1]) * (x - c[0]) + (c[0] - b[0]) * (y - c[1])) / turn;
-            let v = ((c[1] - a[1]) * (x - c[0]) + (a[0] - c[0]) * (y - c[1])) / turn;
-            let w = 1.0 - u - v;
-            let height = u * a[2] + v * b[2] + w * c[2];
-            (u >= 0.0 && v >= 0.0 && w >= 0.0 && height <= z).then_some(height)
-        };
-        let floor = match &self.shape {
-            Shape::Mesh(triangles) => triangles
-                .iter()
-                .filter_map(height_under)
-                .fold(f64::MIN, f64::max),
-            Shape::Levels(faces) => faces
-                .iter()
-                .filter_map(|face| face.height_at(point).filter(|height| *height <= z))
-                .fold(f64::MIN, f64::max),
-            Shape::Prism(_) => return false,
-        };
-        z - floor < near && floor - self.low[2] > 1e-3
+    /// Whether it's no more than the room's outline up to its height, where its solid isn't read.
+    pub fn is_outline(&self) -> bool {
+        matches!(self.shape, Shape::Prism(_))
     }
 
     /// Whether the solid holds `point`. Of a mesh, a ray from it leaves the solid an odd

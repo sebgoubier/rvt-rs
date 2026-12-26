@@ -33,12 +33,12 @@
 //!    `without_volume` frames have no 3D body, and Revit's export leaves them out
 //!    (#309).
 //! 6. Of the frames with volume, one is kept for each ElementId, the newest
-//!    (`selected`); the others are `superseded` by it, or are `nested_components`
-//!    that the export leaves out (#96).
+//!    (`selected`); the others are `superseded` by it. `nested_components` is 0
+//!    since a nested device goes on to the export (RE-79).
 //! 7. Of the selected frames, `handed_to_export` become elements; the others are
 //!    `in_non_primary_design_option`, `not_in_export_phase`,
-//!    `nested_in_door_or_window` or `category_not_exported` (no class of the
-//!    export has the frame's category).
+//!    `nested_in_door_or_window`, `category_not_exported` (no class of the
+//!    export has the frame's category) or `empty_curtain_panel` (RE-580).
 //! 8. [`ElementRecordStages::written_to_model`] counts, in the IFC model, the
 //!    elements of the last step. The others were set aside after the recovery,
 //!    and each is counted once: [`ElementRecordStages::id_already_held`] (an
@@ -143,10 +143,11 @@ pub struct StageCounts {
     /// replaces.
     #[serde(default)]
     pub superseded: usize,
-    /// Frames with volume that are nested MEP components, left out of the export.
+    /// 0 since 0.32.0: a nested device goes on to the export, which leaves it out if it
+    /// draws nothing (RE-79, RE-557).
     #[serde(default)]
     pub nested_components: usize,
-    /// The newest frame of each ElementId, without the nested components.
+    /// The newest frame of each ElementId.
     #[serde(default)]
     pub selected: usize,
     /// Selected frames in a design option other than the primary one.
@@ -155,12 +156,15 @@ pub struct StageCounts {
     /// Selected frames of an element that does not exist in the export phase.
     #[serde(default)]
     pub not_in_export_phase: usize,
-    /// Selected frames of a component nested in a door or window.
+    /// 0 since 0.32.0, as [`Self::nested_components`] is (RE-81).
     #[serde(default)]
     pub nested_in_door_or_window: usize,
     /// Selected frames whose category no class of the export has.
     #[serde(default)]
     pub category_not_exported: usize,
+    /// Selected frames of a curtain panel that fills its grid cell with nothing (RE-580).
+    #[serde(default)]
+    pub empty_curtain_panel: usize,
     /// Selected frames that became elements handed to the export.
     #[serde(default)]
     pub handed_to_export: usize,
@@ -209,6 +213,7 @@ impl StageCounts {
         self.not_in_export_phase += other.not_in_export_phase;
         self.nested_in_door_or_window += other.nested_in_door_or_window;
         self.category_not_exported += other.category_not_exported;
+        self.empty_curtain_panel += other.empty_curtain_panel;
         self.handed_to_export += other.handed_to_export;
     }
 
@@ -239,6 +244,7 @@ impl StageCounts {
                 + self.not_in_export_phase
                 + self.nested_in_door_or_window
                 + self.category_not_exported
+                + self.empty_curtain_panel
                 + self.handed_to_export
         {
             broken.push("selected");
@@ -289,7 +295,8 @@ pub struct ElementRecordStages {
     /// markers stopped at (the one that stopped most), `no_placed_instances`,
     /// `without_volume`, `nested_components`, the way the selected frames were left
     /// out that left out most (`in_non_primary_design_option`,
-    /// `not_in_export_phase`, `nested_in_door_or_window`, `category_not_exported`),
+    /// `not_in_export_phase`, `nested_in_door_or_window`, `category_not_exported`,
+    /// `empty_curtain_panel`),
     /// or, of the elements handed to the export, the cause that set aside most
     /// (`id_already_held`, `below_min_confidence`, `class_not_exported`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -365,6 +372,7 @@ impl ElementRecordStages {
                 ("not_in_export_phase", total.not_in_export_phase),
                 ("nested_in_door_or_window", total.nested_in_door_or_window),
                 ("category_not_exported", total.category_not_exported),
+                ("empty_curtain_panel", total.empty_curtain_panel),
             ])
         } else {
             most(&[

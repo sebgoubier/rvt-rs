@@ -28,9 +28,16 @@
 //!   material's name, a family type's as `<family> : <type>` (the type's
 //!   name alone where the family has the same name).
 //!
-//! Only parameters the file names are written: built-in parameters have no
-//! name here (#255). An enumeration and a real of a spec not listed above
-//! are left out and counted.
+//! Only named parameters are written: those the file's definitions name, and
+//! the built-in parameters RE-515 named from Revit's own export
+//! (`builtin_parameter_names`), each in the set its measured group
+//! gives, of its measured kind, and only on an element of an IFC class it was
+//! measured on (a category can hide a parameter, and Revit writes only those
+//! an element shows). Other built-ins have no name and are left out. An
+//! enumeration and a real of a spec not listed above are left out and counted.
+//!
+//! A wall's `Length` isn't a saved parameter: Revit shows how long the wall's location line is, and
+//! that's what stands in the wall's `Dimensions` here, a curtain wall's too (RE-621).
 //!
 //! The group labels are Revit's English labels for the group type ids the
 //! measured models use; a group not in [`GROUP_LABELS`] is left out.
@@ -38,7 +45,8 @@
 use super::IfcModel;
 use super::entities::{IfcEntity, Property, PropertySet, PropertyValue};
 use crate::RevitFile;
-use crate::research::native_element_parameters::{ElementParameter, ParameterLevel};
+use crate::builtin_parameter_names::Kind;
+use crate::research::native_element_parameters::{ElementParameter, ParameterKind, ParameterLevel};
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -143,9 +151,34 @@ pub fn property(parameter: &ElementParameter) -> Option<Property> {
     revit_property(parameter)
 }
 
+/// A named built-in parameter's measured name (RE-515).
+fn built_in(parameter: &ElementParameter) -> Option<crate::builtin_parameter_names::BuiltInName> {
+    (parameter.kind == ParameterKind::BuiltIn)
+        .then(|| crate::builtin_parameter_names::lookup(parameter.parameter_id))
+        .flatten()
+}
+
+/// The spec a named built-in's measured kind stands for, as far as this
+/// writer reads a spec: its prefix.
+fn built_in_spec(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Length => "autodesk.spec.aec:length-",
+        Kind::Area => "autodesk.spec.aec:area-",
+        Kind::Volume => "autodesk.spec.aec:volume-",
+        Kind::Angle => "autodesk.spec.aec:angle-",
+        Kind::Number => "autodesk.spec.aec:number-",
+        Kind::Integer => "autodesk.spec:spec.int64-",
+        Kind::Boolean | Kind::Text | Kind::Element => "",
+    }
+}
+
 fn revit_property(parameter: &ElementParameter) -> Option<Property> {
     let name = parameter.name.clone()?;
-    let spec = parameter.spec_type_id.as_deref().unwrap_or("");
+    let spec = match (parameter.spec_type_id.as_deref(), built_in(parameter)) {
+        (Some(spec), _) => spec,
+        (None, Some(built_in)) => built_in_spec(built_in.kind),
+        (None, None) => "",
+    };
     let spec_kind = |prefix: &str| spec.starts_with(prefix);
     let value = match parameter.storage_type.as_str() {
         "String" => match parameter.value.as_str() {
@@ -203,20 +236,43 @@ fn revit_property(parameter: &ElementParameter) -> Option<Property> {
     Some(Property { name, value })
 }
 
+/// [`grouped`]'s sets, and of their properties those written under a
+/// built-in name matched on the Snowdon models alone (RE-515's `local_only`),
+/// by (set, name).
+type Grouped = (
+    BTreeMap<&'static str, Vec<Property>>,
+    BTreeSet<(&'static str, String)>,
+);
+
+/// How many of `properties`, written in set `label`, are local-only names.
+fn local_only_count(
+    local_only: &BTreeSet<(&'static str, String)>,
+    label: &'static str,
+    properties: &[Property],
+) -> usize {
+    properties
+        .iter()
+        .filter(|property| local_only.contains(&(label, property.name.clone())))
+        .count()
+}
+
 /// `parameters` grouped into Revit's sets. In each group one parameter is
 /// kept per name with its spaces removed, the one of the lowest parameter id,
-/// whether or not it is written. Returns the sets and how many parameters
-/// were left out.
-fn grouped<'a>(
-    parameters: impl Iterator<Item = &'a ElementParameter>,
-) -> (BTreeMap<&'static str, Vec<Property>>, usize) {
+/// whether or not it is written. Returns the sets, which of their properties
+/// are local-only built-ins, and how many parameters were left out.
+fn grouped<'a>(parameters: impl Iterator<Item = &'a ElementParameter>) -> (Grouped, usize) {
     let mut parameters: Vec<&ElementParameter> = parameters.collect();
     parameters.sort_by_key(|p| p.parameter_id);
     let mut kept: BTreeSet<(&'static str, String)> = BTreeSet::new();
     let mut sets: BTreeMap<&'static str, Vec<Property>> = BTreeMap::new();
+    let mut local_only = BTreeSet::new();
     let mut left_out = 0;
     for parameter in parameters {
-        let Some(label) = group_label(parameter.group_type_id.as_deref()) else {
+        let label = match built_in(parameter) {
+            Some(built_in) => Some(built_in.group),
+            None => group_label(parameter.group_type_id.as_deref()),
+        };
+        let Some(label) = label else {
             left_out += 1;
             continue;
         };
@@ -226,11 +282,16 @@ fn grouped<'a>(
             continue;
         }
         match revit_property(parameter) {
-            Some(property) => sets.entry(label).or_default().push(property),
+            Some(property) => {
+                if built_in(parameter).is_some_and(|built_in| built_in.local_only) {
+                    local_only.insert((label, property.name.clone()));
+                }
+                sets.entry(label).or_default().push(property);
+            }
             None => left_out += 1,
         }
     }
-    (sets, left_out)
+    ((sets, local_only), left_out)
 }
 
 /// Give `model`'s building elements and their type objects Revit's own
@@ -239,6 +300,18 @@ fn grouped<'a>(
 /// set of the same name already written (`Other`, `Identity Data`,
 /// `Phasing`) takes the properties it does not hold.
 pub fn attach(file: &mut RevitFile, model: &mut IfcModel) -> Result<Report> {
+    attach_counting_local_only(file, model).map(|(report, _)| report)
+}
+
+/// [`attach`], and how many of the properties written are built-ins whose
+/// name was matched on the Snowdon models alone (RE-515's `local_only`),
+/// which CI does not fetch: the export's diagnostics count them
+/// (`revit_property_sets_local_only_values`).
+pub(crate) fn attach_counting_local_only(
+    file: &mut RevitFile,
+    model: &mut IfcModel,
+) -> Result<(Report, usize)> {
+    let mut local_only_values = 0;
     let mut by_id: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     for (index, entity) in model.entities.iter().enumerate() {
         let IfcEntity::BuildingElement {
@@ -262,24 +335,63 @@ pub fn attach(file: &mut RevitFile, model: &mut IfcModel) -> Result<Report> {
             held.entry((*element, set.name.clone())).or_insert(position);
         }
     }
+    let mut wall_lengths = super::wall_axes::line_lengths(model);
+    wall_lengths.extend(curtain_wall_lengths(model));
+    report.elements += wall_lengths.len();
+    report.properties += wall_lengths.len();
+    for (&index, &length) in &wall_lengths {
+        let length = Property {
+            name: "Length".to_string(),
+            value: PropertyValue::LengthFeet(length),
+        };
+        merge_element_set(
+            &mut model.entities,
+            &mut held,
+            index,
+            "Dimensions",
+            &[length],
+        );
+    }
     let mut typed: BTreeSet<u32> = BTreeSet::new();
     for (id, indices) in &by_id {
         let Some(parameters) = saved.elements.get(id) else {
             continue;
         };
-        let named = parameters.iter().filter(|p| p.name.is_some());
-        let (instance, left_out) = grouped(
+        // A built-in is written only on the IFC classes Revit's export showed
+        // it on (RE-515): a category can hide it.
+        let ifc_type = indices
+            .first()
+            .and_then(|&index| match &model.entities[index] {
+                IfcEntity::BuildingElement { ifc_type, .. } => Some(ifc_type.clone()),
+                _ => None,
+            });
+        let shown = |p: &&ElementParameter| {
+            built_in(p).is_none_or(|built_in| {
+                ifc_type
+                    .as_deref()
+                    // The model's types are the STEP names, in capitals.
+                    .is_some_and(|class| {
+                        built_in
+                            .ifc_classes
+                            .iter()
+                            .any(|shown| shown.eq_ignore_ascii_case(class))
+                    })
+            })
+        };
+        let named = parameters.iter().filter(|p| p.name.is_some()).filter(shown);
+        let ((instance, instance_local), left_out) = grouped(
             named
                 .clone()
                 .filter(|p| p.level == ParameterLevel::Instance),
         );
         report.left_out += left_out;
-        if !instance.is_empty() {
+        if !instance.is_empty() && !indices.iter().any(|i| wall_lengths.contains_key(i)) {
             report.elements += 1;
         }
         for &index in indices {
             for (label, properties) in &instance {
                 report.properties += properties.len();
+                local_only_values += local_only_count(&instance_local, label, properties);
                 merge_element_set(&mut model.entities, &mut held, index, label, properties);
             }
         }
@@ -289,7 +401,8 @@ pub fn attach(file: &mut RevitFile, model: &mut IfcModel) -> Result<Report> {
             .ok()
             .and_then(|id| model.element_type_ids.get(&id).copied())
         else {
-            let (types, left_out) = grouped(named.filter(|p| p.level == ParameterLevel::Type));
+            let ((types, types_local), left_out) =
+                grouped(named.filter(|p| p.level == ParameterLevel::Type));
             report.left_out += left_out;
             if types.is_empty() {
                 continue;
@@ -298,6 +411,7 @@ pub fn attach(file: &mut RevitFile, model: &mut IfcModel) -> Result<Report> {
             for &index in indices {
                 for (label, properties) in &types {
                     report.properties += properties.len();
+                    local_only_values += local_only_count(&types_local, label, properties);
                     let label = format!("{label}{TYPE_SUFFIX}");
                     merge_element_set(&mut model.entities, &mut held, index, &label, properties);
                 }
@@ -307,7 +421,7 @@ pub fn attach(file: &mut RevitFile, model: &mut IfcModel) -> Result<Report> {
         if !typed.insert(type_id) {
             continue;
         }
-        let (types, left_out) = grouped(named.filter(|p| {
+        let ((types, types_local), left_out) = grouped(named.filter(|p| {
             p.level == ParameterLevel::Type && p.source_element_id == i64::from(type_id)
         }));
         report.left_out += left_out;
@@ -318,13 +432,33 @@ pub fn attach(file: &mut RevitFile, model: &mut IfcModel) -> Result<Report> {
         let sets = model.type_property_sets.entry(type_id).or_default();
         for (label, properties) in types {
             report.properties += properties.len();
+            local_only_values += local_only_count(&types_local, label, &properties);
             sets.push(PropertySet {
                 name: label.to_string(),
                 properties,
             });
         }
     }
-    Ok(report)
+    Ok((report, local_only_values))
+}
+
+/// How long the location line of each curtain wall is, feet, by the wall's index: its base quantity
+/// `Length` is that.
+fn curtain_wall_lengths(model: &IfcModel) -> impl Iterator<Item = (usize, f64)> + '_ {
+    model.entities.iter().filter_map(|entity| {
+        let IfcEntity::ElementPropertySet { element, set } = entity else {
+            return None;
+        };
+        let length = |property: &Property| match property.value {
+            PropertyValue::PositiveLengthFeet(feet) if property.name == "Length" => Some(feet),
+            _ => None,
+        };
+        let of_curtain_wall = set.name == "Qto_CurtainWallQuantities";
+        let length = set.properties.iter().find_map(length);
+        length
+            .filter(|_| of_curtain_wall)
+            .map(|feet| (*element, feet))
+    })
 }
 
 /// Add `properties` to the set `label` of the element at `index`, after

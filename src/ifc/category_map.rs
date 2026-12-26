@@ -210,6 +210,12 @@ pub const MAPPINGS: &[Mapping] = &[
         ifc_type: "IFCELEMENTASSEMBLY",
         predefined_type: Some("TRUSS"),
     },
+    // RE-600: an assembly of any elements, on the 3 of BIM-Speed's Vitoria in Revit 2024's export.
+    Mapping {
+        revit_class: "AssemblyInstance",
+        ifc_type: "IFCELEMENTASSEMBLY",
+        predefined_type: Some("NOTDEFINED"),
+    },
     Mapping {
         revit_class: "StructuralTruss",
         ifc_type: "IFCMEMBER",
@@ -276,9 +282,7 @@ pub const MAPPINGS: &[Mapping] = &[
         ifc_type: "IFCFURNITURE",
         predefined_type: None,
     },
-    // RE-352: system furniture is `IfcSystemFurnitureElement`, with no
-    // `PredefinedType`, in Revit's own IFC4 export of Autodesk's 2018
-    // `rac_basic` sample, for all 3 the sweep selects there.
+    // RE-352: system furniture is `IfcSystemFurnitureElement` in Revit's exports.
     Mapping {
         revit_class: "FurnitureSystem",
         ifc_type: "IFCSYSTEMFURNITUREELEMENT",
@@ -448,6 +452,118 @@ pub const MAPPINGS: &[Mapping] = &[
     Mapping {
         revit_class: "PlumbingEquipment",
         ifc_type: "IFCBUILDINGELEMENTPROXY",
+        predefined_type: None,
+    },
+    // RE-641: as the IFC4 exports of Revit 2024, 2025, 2026 and 2027 write one family of
+    // each of these categories.
+    Mapping {
+        revit_class: "MedicalEquipment",
+        ifc_type: "IFCMEDICALDEVICE",
+        predefined_type: None,
+    },
+    Mapping {
+        revit_class: "FireProtection",
+        ifc_type: "IFCFIRESUPPRESSIONTERMINAL",
+        predefined_type: None,
+    },
+    Mapping {
+        revit_class: "AudioVisualDevice",
+        ifc_type: "IFCAUDIOVISUALAPPLIANCE",
+        predefined_type: None,
+    },
+    Mapping {
+        revit_class: "Signage",
+        ifc_type: "IFCBUILDINGELEMENTPROXY",
+        predefined_type: None,
+    },
+    Mapping {
+        revit_class: "TemporaryStructure",
+        ifc_type: "IFCBUILDINGELEMENTPROXY",
+        predefined_type: None,
+    },
+    Mapping {
+        revit_class: "Road",
+        ifc_type: "IFCBUILDINGELEMENTPROXY",
+        predefined_type: None,
+    },
+    Mapping {
+        revit_class: "StructuralStiffener",
+        ifc_type: "IFCPLATE",
+        predefined_type: None,
+    },
+    Mapping {
+        revit_class: "SecurityDevice",
+        ifc_type: "IFCBUILDINGELEMENTPROXY",
+        predefined_type: None,
+    },
+    Mapping {
+        revit_class: "NurseCallDevice",
+        ifc_type: "IFCSWITCHINGDEVICE",
+        predefined_type: None,
+    },
+    Mapping {
+        revit_class: "TelephoneDevice",
+        ifc_type: "IFCELECTRICAPPLIANCE",
+        predefined_type: None,
+    },
+    Mapping {
+        revit_class: "MechanicalControlDevice",
+        ifc_type: "IFCCONTROLLER",
+        predefined_type: None,
+    },
+    Mapping {
+        revit_class: "BridgeAbutment",
+        ifc_type: "IFCSLAB",
+        predefined_type: Some("FLOOR"),
+    },
+    Mapping {
+        revit_class: "BridgePier",
+        ifc_type: "IFCCOLUMN",
+        predefined_type: Some("COLUMN"),
+    },
+    Mapping {
+        revit_class: "BridgeCable",
+        ifc_type: "IFCBUILDINGELEMENTPROXY",
+        predefined_type: None,
+    },
+    Mapping {
+        revit_class: "BridgeDeck",
+        ifc_type: "IFCSLAB",
+        predefined_type: Some("FLOOR"),
+    },
+    Mapping {
+        revit_class: "BridgeBearing",
+        ifc_type: "IFCBUILDINGELEMENTPROXY",
+        predefined_type: None,
+    },
+    Mapping {
+        revit_class: "BridgeFraming",
+        ifc_type: "IFCBUILDINGELEMENTPROXY",
+        predefined_type: None,
+    },
+    Mapping {
+        revit_class: "VibrationManagement",
+        ifc_type: "IFCBUILDINGELEMENTPROXY",
+        predefined_type: None,
+    },
+    Mapping {
+        revit_class: "ExpansionJoint",
+        ifc_type: "IFCBUILDINGELEMENTPROXY",
+        predefined_type: None,
+    },
+    Mapping {
+        revit_class: "StructuralTendon",
+        ifc_type: "IFCBUILDINGELEMENTPROXY",
+        predefined_type: None,
+    },
+    Mapping {
+        revit_class: "FabricationDuctworkStiffener",
+        ifc_type: "IFCBUILDINGELEMENTPROXY",
+        predefined_type: None,
+    },
+    Mapping {
+        revit_class: "MEPAncillaryFraming",
+        ifc_type: "IFCBUILDINGELEMENTPART",
         predefined_type: None,
     },
     // #1989: Revit's IFC4 export writes a gutter whose own "Export to IFC As"
@@ -648,14 +764,23 @@ pub static HORIZONTAL_BRACING_BRACE: Mapping = Mapping {
     predefined_type: Some("BRACE"),
 };
 
+/// A family of the Structural Framing category that was placed as an ordinary object
+/// (`NOT_STRUCTURAL_FIELD` of `partition_schema_mvp`, RE-641): the category's own class in
+/// Autodesk's exporter, which makes a beam or a member only of what is placed as one
+/// (`ExporterUtil.OverrideExportTypeForStructuralFamilies`, CLEANROOM.md source 5).
+pub static FRAMING_PROXY: Mapping = Mapping {
+    revit_class: "StructuralFraming",
+    ifc_type: "IFCBUILDINGELEMENTPROXY",
+    predefined_type: Some("NOTDEFINED"),
+};
+
 /// The structural usage a framing instance's record stores for the braces
 /// Revit's IFC4 exports write as `IfcMember` `BRACE` (#2283, RE-507). Read from the
 /// files, not from the API's enumeration: by Tag, `rst_advanced` 2019's 22
 /// framing instances with usage 12 are exactly the 22 `IfcMember` `BRACE` of
 /// Revit 2024's export (24.3.60) and of Revit 2026's (26.5.0.14, upgrading the
 /// file), all of one hollow-section type. The two engines disagree on other
-/// usages: the 4 of that type with usage 11 are `IfcBeam` in Revit 2024's and
-/// `IfcMember` `CHORD` in Revit 2026's, so usage 11 stays a beam. How Revit
+/// usages, such as [`CHORD_USAGE`]. How Revit
 /// 2024 classes a brace is a native call that isn't open source; Autodesk's
 /// exporter source of 2025 on swaps a framing instance's category for its
 /// usage's sub-category (`ExporterUtil.GetSpecificCategoryForElement`). The only
@@ -675,13 +800,14 @@ pub static BRACE_MEMBER: Mapping = Mapping {
 };
 
 /// The structural usage a framing instance's record stores for the joists
-/// Revit 2026's IFC4 export writes as `IfcBeam` `JOIST` (RE-507): by Tag, the
-/// 198 framing instances of `rst_basic`'s own 2026 save with usage 4 are
-/// exactly that export's 198 `JOIST`, on occurrence and type. Revit 2024's
-/// exports of the 2024 save of `rst_basic` and of `rst_advanced`'s 2019 save
-/// write their usage-4 framing as `BEAM`, so the class follows the usage only
-/// on the releases of `partition_schema_mvp::USAGE_CLASS_REVIT_VERSIONS`, the
-/// ones a Revit 2024 export cannot exist for.
+/// Revit 2025's and 2026's IFC4 exports write as `IfcBeam` `JOIST` (RE-507): by
+/// Tag, the 198 framing instances of `rst_basic`'s own 2026 save with usage 4
+/// are exactly Revit 2026's export's 198 `JOIST`, and the 602 of Snowdon Towers
+/// Structural's 2025 save Revit 25.4's 602, on occurrence and type. Revit
+/// 2024's exports of the 2024 save of `rst_basic` and of `rst_advanced`'s 2019
+/// save write their usage-4 framing as `BEAM`, so the class follows the usage
+/// only on the releases of `partition_schema_mvp::USAGE_CLASS_REVIT_VERSIONS`,
+/// the ones a Revit 2024 export cannot exist for.
 pub const JOIST_USAGE: u64 = 4;
 
 /// A framing instance with [`JOIST_USAGE`] on a save of
@@ -694,11 +820,12 @@ pub static JOIST_BEAM: Mapping = Mapping {
 };
 
 /// The structural usage a framing instance's record stores for the purlins
-/// Revit 2026's IFC4 export writes as `IfcMember` `PURLIN` (RE-507): by Tag,
-/// the 102 framing instances of `rst_basic`'s own 2026 save with usage 5 are
-/// exactly that export's 102 `PURLIN` members, on occurrence and type. Revit
-/// 2024's export of `rst_basic`'s 2024 save writes them `IfcBeam` `BEAM`, so
-/// the class follows the usage only on the releases of
+/// Revit 2025's and 2026's IFC4 exports write as `IfcMember` `PURLIN` (RE-507):
+/// by Tag, the 102 framing instances of `rst_basic`'s own 2026 save with usage
+/// 5 are exactly Revit 2026's export's 102 `PURLIN` members, and the 25 of
+/// Snowdon Towers Structural's 2025 save Revit 25.4's 25, on occurrence and
+/// type. Revit 2024's export of `rst_basic`'s 2024 save writes them `IfcBeam`
+/// `BEAM`, so the class follows the usage only on the releases of
 /// `partition_schema_mvp::USAGE_CLASS_REVIT_VERSIONS`.
 pub const PURLIN_USAGE: u64 = 5;
 
@@ -709,6 +836,24 @@ pub static PURLIN_MEMBER: Mapping = Mapping {
     revit_class: "StructuralFraming",
     ifc_type: "IFCMEMBER",
     predefined_type: Some("PURLIN"),
+};
+
+/// The structural usage a framing instance's record stores for the chords of a
+/// truss, which Revit 2025's, 2026's and 2027's IFC4 exports write as
+/// `IfcMember` `CHORD` (RE-507 §9): by Tag, the 4 framing instances with usage
+/// 11 of `rst_advanced`'s own save of each of those years are exactly that
+/// export's 4 `CHORD`, on the type and, where it's written, the occurrence.
+/// Revit 2024's export of the 2019 save writes them `IfcBeam` `BEAM`, so the
+/// class follows the usage only on the releases of
+/// `partition_schema_mvp::USAGE_CLASS_REVIT_VERSIONS`.
+pub const CHORD_USAGE: u64 = 11;
+
+/// A framing instance with [`CHORD_USAGE`] on a save of
+/// `partition_schema_mvp::USAGE_CLASS_REVIT_VERSIONS`: `IfcMember` `CHORD`.
+pub static CHORD_MEMBER: Mapping = Mapping {
+    revit_class: "StructuralFraming",
+    ifc_type: "IFCMEMBER",
+    predefined_type: Some("CHORD"),
 };
 
 /// [`lookup`] for an element whose record names its own class
@@ -907,6 +1052,12 @@ pub const EXPORT_OVERRIDE_TARGETS: &[Mapping] = &[
         ifc_type: "IFCPIPESEGMENT",
         predefined_type: None,
     },
+    // #1695: a chair that a contributor's Revit 2020 file sets so (RE-591).
+    Mapping {
+        revit_class: "IfcBuildingElementProxy",
+        ifc_type: "IFCBUILDINGELEMENTPROXY",
+        predefined_type: None,
+    },
 ];
 
 /// The Revit classes an [`EXPORT_OVERRIDE_TARGETS`] value is acted on for,
@@ -931,6 +1082,7 @@ const OVERRIDE_CLASS_LIMITS: &[(&str, &[&str])] = &[
         ],
     ),
     ("IfcPipeSegment", &["Gutter"]),
+    ("IfcBuildingElementProxy", &["Furniture"]),
 ];
 
 /// The Revit classes an [`EXPORT_OVERRIDE_TARGETS`] value is not acted on for,
@@ -1044,8 +1196,8 @@ pub fn space_predefined_type_for(value: &str) -> Option<&'static str> {
 /// of one or two Revit categories (Wall and ArcWall, Ramp, LightingFixture,
 /// Pipe and Gutter). A wall with no value keeps the mapping's `NOTDEFINED`,
 /// which is what Revit writes there; a ramp, light fixture or pipe segment
-/// with none keeps `$`, since Revit writes `NOTDEFINED` on some of them and
-/// no 2027 export of the three is measured.
+/// with none has the `NOTDEFINED` of `NOTDEFINED_DEFAULTS` on the releases
+/// it is measured on (RE-640).
 const PREDEFINED_TYPE_ENUMERATORS: &[(&str, &[&str])] = &[
     (
         "IFCSLAB",

@@ -928,6 +928,7 @@ const PROFILE_FRAME_READERS: &[&str] = &[
     "type_i_section",
     "pipe_connectors",
     "family_forms",
+    "saved_graphics",
 ];
 
 /// The readers whose value a body with this `BodySource` is drawn from (#1360):
@@ -1037,13 +1038,15 @@ fn body_readers(body: &str) -> &'static [&'static str] {
 
 /// The readers whose value a profile with this `ProfileSource` is drawn from
 /// (#1368): the sketch lines and the Sketch's curve list for a profile solved
-/// from sketch lines, the type symbol's frame for a type's section.
+/// from sketch lines, the type symbol's frame for a type's section, and the shape Revit
+/// saved for a floor or ceiling that isn't its sketch (RE-609).
 fn profile_readers(profile: Option<&str>) -> &'static [&'static str] {
     match profile {
         Some(crate::element_record_plan_profiles::PLAN_PROFILE_SOURCE) => {
             &["sketch_lines", "sketch_list", "sketch_line_data"]
         }
         Some(crate::partition_schema_mvp::TYPE_PROFILE_SOURCE) => &["type_section"],
+        Some(super::saved_meshes::SAVED_MESH_BODY_SOURCE) => &["saved_graphics"],
         Some(source) if crate::partition_room_boundaries::is_room_outline_source(source) => {
             &["room_solid_faces"]
         }
@@ -1089,6 +1092,8 @@ fn property_readers(name: &str, value: &str) -> &'static [&'static str] {
             ec::WALL_TOP_COVER_BODY_HEIGHT_SOURCE
             | ec::WALL_TOP_STEPPED_BODY_HEIGHT_SOURCE
             | ec::WALL_TOP_SLOPED_BODY_HEIGHT_SOURCE => WALL_TOP_READERS,
+            // RE-585: the plane of a layered wall's top is its saved mesh's.
+            super::saved_meshes::SAVED_MESH_BODY_SOURCE => &["saved_graphics"],
             _ => &[],
         },
         ec::WALL_BASE_SOURCE_PROPERTY => match value {
@@ -1108,16 +1113,20 @@ fn property_readers(name: &str, value: &str) -> &'static [&'static str] {
             super::saved_meshes::SAVED_MESH_BODY_SOURCE => &["saved_graphics"],
             _ => &[],
         },
-        // RE-521: a corner's layers are ordered by the two walls' own records.
+        // RE-521: a corner's layers are ordered by the two walls' own records. RE-564: how
+        // far each goes past the wall is in its record too.
         ec::WALL_LAYER_JOIN_HEIGHT_SOURCE_PROPERTY => match value {
-            ec::WALL_LAYER_JOIN_HEIGHT_SOURCE | ec::WALL_LAYER_JOIN_END_AT_OPENING => {
-                &["native_wall"]
-            }
+            ec::WALL_LAYER_JOIN_HEIGHT_SOURCE
+            | ec::WALL_LAYER_HEIGHT_SOURCE
+            | ec::WALL_LAYER_JOIN_END_AT_OPENING
+            | ec::WALL_LAYER_JOIN_END_AT_FLOOR => &["native_wall"],
             _ => &[],
         },
         // RE-522: the columns a wall gives way to are named in its own record.
         super::wall_columns::WALL_CUT_SOURCE_PROPERTY => match value {
             super::wall_columns::WALL_CUT_AT_JOINED_COLUMNS => &["native_wall"],
+            // RE-588: the cuts of a wall of several layers are its saved mesh's.
+            super::saved_meshes::SAVED_MESH_BODY_SOURCE => &["saved_graphics"],
             _ => &[],
         },
         // RE-358: a wall's elevation profile carried on to its end is drawn

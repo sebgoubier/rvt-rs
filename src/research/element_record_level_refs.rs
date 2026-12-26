@@ -119,8 +119,17 @@ pub const OWN_PLANE_LEVEL_SOURCE: &str = "native_own_plane_first_level";
 pub const COLUMN_BASE_LEVEL_SOURCE: &str = "partition_element_record_column_base_level";
 
 /// Value of [`LEVEL_BIND_SOURCE_FIELD`] for an element whose reference lists name no one
-/// Level, and whose own native record is on one (`m_assocLevelId`, RE-553).
+/// Level, and whose own native record is on one (`m_assocLevelId`, RE-553), or whose lists name
+/// several, where that one isn't the one its base gives (RE-598).
 pub const ASSOCIATED_LEVEL_SOURCE: &str = "native_associated_level";
+
+/// Value of [`LEVEL_BIND_SOURCE_FIELD`] for a family instance on a work plane: its Schedule
+/// Level, or the Level that plane lies on (RE-598).
+pub const WORK_PLANE_LEVEL_SOURCE: &str = "native_work_plane_level";
+
+/// Value of [`LEVEL_BIND_SOURCE_FIELD`] for a part of a family instance given the Level of
+/// the one it's nested in (RE-598).
+pub const OWNER_LEVEL_SOURCE: &str = "native_owner_level";
 
 /// Value of [`LEVEL_BIND_SOURCE_FIELD`] for a beam system given the highest storey
 /// Level at or below the lowest end of its beams' lines (RE-537).
@@ -129,6 +138,9 @@ pub const BEAM_SYSTEM_BASE_LEVEL_SOURCE: &str = "native_beam_system_base_level";
 /// Value of [`LEVEL_BIND_SOURCE_FIELD`] for a truss given the Level its own record is
 /// drawn from (RE-537).
 pub const TRUSS_REFERENCE_LEVEL_SOURCE: &str = "native_truss_reference_level";
+
+/// The storey of an assembly, by the bottom of its lowest part (RE-600).
+pub const ASSEMBLY_BASE_LEVEL_SOURCE: &str = "native_assembly_base_level";
 
 /// How far above the bottom of an element that's on no Level its storey may be (RE-553).
 /// Revit's export of the BIM4LCA office has a ramp on the storey 0.1 m (0.3281 ft) above its

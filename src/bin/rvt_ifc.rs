@@ -14,6 +14,7 @@ use rvt::{
     RevitFile,
     ifc::{
         ExportDiagnostics, ExportKind, ExportOptions, ExportQualityMode, SavedMeshChoice,
+        link_merge::{LinkOptions, export_linked_step},
         run_export_with_limits,
         saved_meshes::SavedMeshLimits,
         step_writer::{StepOptions, write_step_to, write_step_to_with_space_materials},
@@ -91,10 +92,11 @@ struct Args {
     diagnostic_proxies: bool,
     /// Draw every element whose body would be its record's bounding box
     /// (furniture, fixtures, equipment and the rest) from the mesh Revit
-    /// saved for display (#255), on any release. This is the default on Revit
-    /// 2023 to 2027, so the switch changes only Revit 2015 to 2022 files
-    /// (RE-342). The walls that embed a curtain wall are drawn so on Revit
-    /// 2024 to 2027 where Revit raised their base (RE-340).
+    /// saved for display (#255). This is the default on every release whose
+    /// saved graphics are read, Revit 2015 to 2027 (#1158); until 0.30.0 a
+    /// Revit 2015 to 2022 file needed the switch. The walls that embed a
+    /// curtain wall are drawn so on Revit 2024 to 2027 where Revit raised
+    /// their base (RE-340).
     #[arg(long, conflicts_with_all = ["placeholder", "no_saved_meshes"])]
     saved_meshes: bool,
     /// Limit the field values read from one Saved graphics graph.
@@ -170,6 +172,12 @@ struct Args {
     /// so does rvt-ifc by default (RE-242).
     #[arg(long)]
     no_base_quantities: bool,
+    /// Leave out the reinforcing bars and the groups that hold them. A structural model can
+    /// have more bars than everything else together, so without them the file is a good deal
+    /// smaller, for a check that needs none. How many elements were left out is in the
+    /// summary and in the diagnostics (#1829).
+    #[arg(long)]
+    no_reinforcement: bool,
     /// Write a JSON diagnostics sidecar for bug reports and support.
     ///
     /// The sidecar includes input metadata, decoded/exported element counts,
@@ -262,6 +270,14 @@ struct Args {
     /// being read. The diagnostics list the streams that were not read.
     #[arg(long)]
     allow_partial: bool,
+    /// Put the project's linked Revit files in the IFC, too. DIR is the folder
+    /// that holds them, each under the name the project saved for it. Each link
+    /// is a site of its own, with its building and storeys, where the project
+    /// places it. Its objects get new GlobalIds, so a file can be linked more
+    /// than once. With `--allow-partial` a file that isn't in DIR is left out.
+    /// Links that are unloaded or mirrored are left out in any case.
+    #[arg(long, value_name = "DIR")]
+    link_dir: Option<PathBuf>,
 }
 
 /// A resource limit kept part of the input from being read, and
@@ -307,14 +323,12 @@ fn run(args: Args) -> anyhow::Result<()> {
             args.input.display()
         );
     }
-    let mut rf = RevitFile::open_with_limits(
-        &args.input,
-        rvt::cli::open_limits(
-            args.max_stream_bytes,
-            args.max_inflate_bytes,
-            args.large_model,
-        ),
-    )?;
+    let open_limits = rvt::cli::open_limits(
+        args.max_stream_bytes,
+        args.max_inflate_bytes,
+        args.large_model,
+    );
+    let mut rf = RevitFile::open_with_limits(&args.input, open_limits)?;
     let quality_mode = ExportQualityMode::from(args.mode);
     let run = run_export_with_limits(
         &mut rf,
@@ -370,6 +384,44 @@ fn run(args: Args) -> anyhow::Result<()> {
         anyhow::bail!("{err}");
     }
 
+    let linked = match &args.link_dir {
+        Some(folder) => {
+            let mut links = LinkOptions::new(folder);
+            links.leave_out_missing = args.allow_partial;
+            links.walker = walker_limits_from_args(&args);
+            links.open = open_limits;
+            links.anonymize = args.anonymize;
+            Some(export_linked_step(
+                &mut rf,
+                &model,
+                &export_options(&args),
+                &StepOptions { timestamp },
+                &links,
+            )?)
+        }
+        None => None,
+    };
+    if let Some(linked) = &linked {
+        for warning in &linked.warnings {
+            eprintln!("rvt-ifc: {warning}");
+        }
+        if !linked.partial.is_empty() {
+            eprintln!(
+                "rvt-ifc: {} linked file(s) not read whole, see above",
+                linked.partial.len()
+            );
+            if !args.allow_partial {
+                if let Some(diagnostics_path) = &args.diagnostics {
+                    write_diagnostics_sidecar(diagnostics_path, &diagnostics, args.anonymize)?;
+                }
+                return Err(PartialRead.into());
+            }
+            eprintln!("rvt-ifc: writing the IFC without what was not read (--allow-partial)");
+        }
+    }
+    let linked_count = linked.as_ref().map_or(0, |linked| linked.links.len());
+    let linked_step = linked.map(|linked| linked.step);
+
     warn_about_export_quality(&diagnostics);
 
     let options = StepOptions { timestamp };
@@ -378,7 +430,12 @@ fn run(args: Args) -> anyhow::Result<()> {
     // are released (#1075).
     let mut observed_step = None;
     drop(rf);
-    let written = if args.observation.is_some() {
+    let written = if let Some(step) = linked_step {
+        write_whole(&out_path, step.as_bytes())?;
+        let written = step.len() as u64;
+        observed_step = Some(step);
+        written
+    } else if args.observation.is_some() {
         // Built through the streaming writer, which refuses a model holding a
         // non-finite number rather than write a file no IFC reader opens.
         let mut bytes = Vec::new();
@@ -416,6 +473,12 @@ fn run(args: Args) -> anyhow::Result<()> {
         }
     };
     eprintln!("rvt-ifc: wrote {written} bytes to {}", out_path.display());
+    if let Some(dir) = &args.link_dir {
+        eprintln!(
+            "rvt-ifc: {linked_count} link(s) in it, from {}",
+            dir.display()
+        );
+    }
     for line in export_summary(
         &diagnostics,
         args.diagnostics.is_some(),
@@ -446,10 +509,9 @@ fn run(args: Args) -> anyhow::Result<()> {
 
 /// The switches that change the model: the document exporter by default,
 /// `--placeholder` or `--diagnostic-proxies` for the others; the saved-graphics
-/// bodies are every boxed one on any release with `--saved-meshes`, none with
-/// `--no-saved-meshes`, and otherwise every boxed one on Revit 2023 to 2027
-/// and the walls that embed a curtain wall where Revit raised their base on
-/// Revit 2024 to 2027 (RE-340).
+/// bodies are none with `--no-saved-meshes`, and otherwise every boxed one on
+/// Revit 2015 to 2027 and the walls that embed a curtain wall where Revit
+/// raised their base on Revit 2024 to 2027 (RE-340).
 fn export_options(args: &Args) -> ExportOptions {
     let kind = if args.placeholder {
         ExportKind::Placeholder
@@ -481,6 +543,7 @@ fn export_options(args: &Args) -> ExportOptions {
         .with_site_lines(args.site_lines)
         .with_nested_parts(args.nested_parts)
         .with_no_base_quantities(args.no_base_quantities)
+        .with_no_reinforcement(args.no_reinforcement)
         .with_phase(args.phase.clone())
         .with_element_provenance(args.element_provenance)
         .with_export_decisions(args.export_decisions)
@@ -1070,6 +1133,9 @@ fn export_summary(diagnostics: &ExportDiagnostics, has_sidecar: bool, family: bo
             let what = match item.reason.as_str() {
                 "element_record_without_volume" => "without a 3D body",
                 "element_draws_nothing" => "that draw nothing of their own",
+                "element_nested_graphics_not_read" => {
+                    "devices nested in others, whose saved shapes were not read"
+                }
                 "element_record_in_non_primary_design_option" => "in non-primary design options",
                 "element_record_empty_curtain_panel" => "empty curtain panels",
                 "element_record_curtain_host_panel" => {
@@ -1085,7 +1151,14 @@ fn export_summary(diagnostics: &ExportDiagnostics, has_sidecar: bool, family: bo
                     "family instances in the terrain's category"
                 }
                 "element_record_space_bounded_by_link" => "MEP spaces a linked model bounds",
-                "grid_line_not_straight" => "curved or sloping grid lines",
+                "grid_line_not_straight" => "sloping grid lines",
+                "grid_arc_without_line_through_centre" => {
+                    "curved grid lines whose centre no straight one runs through"
+                }
+                "grid_line_alone_in_its_direction" => {
+                    "grid lines with none of another direction to make a grid with"
+                }
+                "grid_line_crosses_no_storey" => "grid lines that no storey's elevation crosses",
                 "grid_line_beyond_limit" => "grid lines, more than any building has",
                 "room_not_in_export_phase" => "rooms in a phase other than the export phase",
                 "element_record_family_type_draws_nothing" => {
@@ -1113,6 +1186,33 @@ fn export_summary(diagnostics: &ExportDiagnostics, has_sidecar: bool, family: bo
     if let Some(item) = steel {
         lines.push(format!(
             "  not written, though Revit's own export may have them: {} steel connections",
+            item.count
+        ));
+    }
+    // #2547: what isn't read, by Revit's name of its category.
+    let unread = diagnostics
+        .skipped
+        .iter()
+        .find(|item| item.reason == "element_record_category_not_read");
+    if let Some(item) = unread {
+        let kinds: Vec<String> = item
+            .classes
+            .iter()
+            .map(|(name, count)| format!("{count} {name}"))
+            .collect();
+        lines.push(format!(
+            "  not written, as rvt-rs doesn't read them yet: {}",
+            kinds.join(", ")
+        ));
+    }
+    // #1829: left out by --no-reinforcement, so nobody takes it for a loss.
+    let bars = diagnostics
+        .skipped
+        .iter()
+        .find(|item| item.reason == "element_record_reinforcement_off");
+    if let Some(item) = bars {
+        lines.push(format!(
+            "  not written, as --no-reinforcement asks: {} reinforcing bar elements, each a bar or a set of bars",
             item.count
         ));
     }
@@ -1152,22 +1252,29 @@ fn ifc_type_display(upper: &str) -> String {
     const NAMES: &[&str] = &[
         "IfcAirTerminal",
         "IfcAlarm",
+        "IfcAudioVisualAppliance",
         "IfcBeam",
+        "IfcBuildingElementPart",
         "IfcBuildingElementProxy",
         "IfcCableCarrierFitting",
         "IfcCableCarrierSegment",
         "IfcColumn",
+        "IfcController",
         "IfcCovering",
         "IfcCurtainWall",
         "IfcDoor",
         "IfcDuctFitting",
         "IfcDuctSegment",
         "IfcElectricAppliance",
+        "IfcFireSuppressionTerminal",
         "IfcFlowController",
+        "IfcFlowSegment",
         "IfcFlowTerminal",
         "IfcFooting",
         "IfcFurniture",
+        "IfcGeographicElement",
         "IfcLightFixture",
+        "IfcMedicalDevice",
         "IfcMember",
         "IfcPipeFitting",
         "IfcPipeSegment",
@@ -1182,6 +1289,7 @@ fn ifc_type_display(upper: &str) -> String {
         "IfcSpace",
         "IfcStair",
         "IfcStairFlight",
+        "IfcSwitchingDevice",
         "IfcSystemFurnitureElement",
         "IfcTransportElement",
         "IfcValve",

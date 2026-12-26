@@ -14,8 +14,7 @@ pub(super) struct OldRecords {
 /// Revit 2023 elements from their partition element records (RE-81): each
 /// placed instance of a [`crate::partition_element_records::RECOVERED_CATEGORIES`]
 /// category, with its box as its body, into the bucket its category
-/// feeds. Components nested in doors and windows are left out
-/// ([`nested_in_openings`]). Doors and windows bind to their host wall by
+/// feeds. Doors and windows bind to their host wall by
 /// the 2024 rule (RE-85) on 2023's reference lists, and every element to
 /// the one Level its list names (RE-107). On 2016 to 2023 an element in a
 /// non-primary design option, or not in the export phase, is left out
@@ -29,8 +28,9 @@ pub(super) fn recover_2023_records(
     use crate::partition_element_records as per;
     // The frames that stop are listed only for the log of decisions.
     let want_frames = rf.recording_frame_decisions();
-    let (records, mut stages) =
+    let (mut records, mut stages) =
         crate::partition_element_records_2023::scan_records_counted(rf, revit_version, want_frames);
+    let panel_walls = take_panel_walls(rf, &mut records, &mut stages, wall_reads);
     let names = type_and_family_names_2023(rf, &records);
     let system_types = system_type_names_2023(rf, revit_version, &records);
     let mut selected = select_newest_instance_records(records, &mut stages);
@@ -56,9 +56,7 @@ pub(super) fn recover_2023_records(
             }
         });
     }
-    // Only a family instance can be nested; a host wall and the doors it
-    // hosts name each other too (RE-76's class tag, at the same place on
-    // 2023).
+    // RE-76's class tag, at the same place on 2023.
     let family_instance = rf.memoised_schema_classes().ok().and_then(|classes| {
         classes
             .classes
@@ -66,17 +64,13 @@ pub(super) fn recover_2023_records(
             .find(|class| class.name == "FamilyInstance")
             .map(|class| class.tag)
     });
-    let nested = match family_instance {
-        Some(tag) => nested_in_openings(&selected, tag),
-        None => BTreeSet::new(),
-    };
     // Each record names its Level in its reference list, as on 2024
     // (RE-107).
     let level_ids = level_element_ids(rf, revit_version).unwrap_or_default();
     // A family instance the reference-list join leaves untyped is typed from its
     // own native record, its master symbol's and that symbol's family's (RE-477
-    // for doors and windows, RE-532 for the rest): the list holds the master
-    // symbol, not Revit's type.
+    // for doors and windows, RE-578 for curtain panels and mullions, RE-532 for
+    // the rest): the list holds the master symbol, not Revit's type.
     let untyped: BTreeSet<u64> = selected
         .values()
         .filter(|record| {
@@ -84,29 +78,52 @@ pub(super) fn recover_2023_records(
                 && per::RECOVERED_CATEGORIES
                     .iter()
                     .any(|(category, _)| *category == record.builtin_category)
-                && !nested.contains(&record.element_id)
                 && !names.contains_key(&record.element_id)
         })
         .map(|record| u64::from(record.element_id))
         .collect();
     let native_types =
         crate::native_instance_types::instance_types(rf, &untyped).unwrap_or_default();
+    let mut unread = Vec::new();
     for record in selected.values() {
-        if nested.contains(&record.element_id) {
-            stages.counts_mut(&record.stream).nested_in_door_or_window += 1;
-            continue;
-        }
         let Some((_, class)) = per::RECOVERED_CATEGORIES
             .iter()
             .find(|(category, _)| *category == record.builtin_category)
         else {
             stages.counts_mut(&record.stream).category_not_exported += 1;
+            if let Some(name) = per::unread_category(record.builtin_category) {
+                unread.push(per::LeftOutElement::from_record(record, name));
+            }
             continue;
         };
+        // A curtain panel that fills its grid cell with nothing is left out, as
+        // Revit's export does (RE-580).
+        if native_types
+            .get(&u64::from(record.element_id))
+            .is_some_and(|native| native.empty)
+        {
+            stages.counts_mut(&record.stream).empty_curtain_panel += 1;
+            continue;
+        }
         stages.counts_mut(&record.stream).handed_to_export += 1;
         stages.handed.insert(record.element_id, *class);
         let mut decoded = element_record_decoded(record, class, &level_ids);
-        if let Some((type_id, type_name, family_name)) = names.get(&record.element_id) {
+        if let Some((type_id, type_name)) = panel_walls.get(&record.element_id) {
+            decoded.fields.push((
+                TYPE_ID_FIELD.into(),
+                InstanceField::ElementId {
+                    tag: 0,
+                    id: *type_id,
+                },
+            ));
+            decoded.fields.push((
+                TYPE_NAME_FIELD.into(),
+                InstanceField::String(type_name.clone()),
+            ));
+            decoded
+                .fields
+                .push((CURTAIN_PANEL_WALL_FIELD.into(), InstanceField::Bool(true)));
+        } else if let Some((type_id, type_name, family_name)) = names.get(&record.element_id) {
             decoded.fields.push((
                 TYPE_ID_FIELD.into(),
                 InstanceField::ElementId {
@@ -168,16 +185,26 @@ pub(super) fn recover_2023_records(
             _ => out.products.push(decoded),
         }
     }
+    if !unread.is_empty() {
+        rf.note_left_out(per::CATEGORY_NOT_READ_REASON, unread);
+    }
     // What became of each frame, for the diagnostics (#1389).
     rf.note_element_record_stages(stages);
     // --- Walls cut back by the walls they join, by 2024's solver (RE-26,
     // RE-29): a 2023 record box is the untrimmed wall too, and its
     // reference list names the walls it joins (RE-120) ---
     let schema_classes = rf.memoised_schema_classes().ok();
+    // A wall at an angle isn't as thick as its box is narrow. It keeps its whole
+    // box, which its line or its saved mesh replaces, and cuts no other wall back
+    // by half of it (RE-593).
+    let angled = wall_reads
+        .angled(rf, &wall_ids_of(&out.walls))
+        .unwrap_or_default();
     let wall_records: Vec<per::PartitionElementRecord> = out
         .walls
         .iter()
         .filter_map(|wall| wall.id.and_then(|id| selected.get(&id)).cloned())
+        .filter(|record| !angled.contains(&u64::from(record.element_id)))
         .filter(|record| !is_non_straight_wall_class(schema_classes.as_deref(), record.class_tag))
         .collect();
     let trims = crate::element_record_wall_joins::join_trims(&wall_records);
@@ -203,7 +230,7 @@ pub(super) fn recover_2023_records(
             matches!(
                 record.builtin_category,
                 per::OST_COLUMNS | per::OST_STRUCTURAL_COLUMNS
-            ) && !nested.contains(&record.element_id)
+            )
         })
         .cloned()
         .collect();
@@ -246,6 +273,66 @@ pub(super) fn recover_2023_records(
     }
 }
 
+/// Add to `records` the walls that fill the place of a curtain wall's panel, which the scan left
+/// among the panels' shells, and give the type of each and its name (RE-625).
+///
+/// Revit's exports write such a wall where its type is a basic one: its own record holds a
+/// `HostPanelInfo`, which names the panel, and the type's is a `BasicWallType`. The other shells
+/// are curtain walls in a panel's place, whose own panels are written instead. That tells the 4
+/// walls of `ALD26 Before` from its 64 shells.
+fn take_panel_walls(
+    rf: &mut RevitFile,
+    records: &mut Vec<crate::partition_element_records::PartitionElementRecord>,
+    stages: &mut crate::partition_element_records_2023::RecordStages,
+    wall_reads: &mut crate::native_walls::WallReads,
+) -> BTreeMap<u32, (u32, String)> {
+    use crate::partition_element_records as per;
+    let shells = std::mem::take(&mut stages.panel_shells);
+    if shells.is_empty() {
+        return BTreeMap::new();
+    }
+    let ids: BTreeSet<u64> = shells
+        .iter()
+        .map(|shell| u64::from(shell.element_id))
+        .collect();
+    // With the file's other walls, so that the readers after this find all of them read.
+    let walls = records
+        .iter()
+        .filter(|record| record.builtin_category == per::OST_WALLS && record.is_exported_instance())
+        .map(|record| u64::from(record.element_id))
+        .chain(ids.iter().copied())
+        .collect();
+    let types = wall_reads.types(rf, &walls).unwrap_or_default();
+    let panels = wall_reads.host_panels(rf, &ids).unwrap_or_default();
+    let taken: BTreeMap<u32, (u32, String)> = panels
+        .iter()
+        .filter_map(|panel| {
+            let (type_id, read) = types.get(panel).filter(|(_, read)| read.basic)?;
+            let ids = (u32::try_from(*panel).ok()?, u32::try_from(*type_id).ok()?);
+            Some((ids.0, (ids.1, read.name.clone()?)))
+        })
+        .collect();
+    for shell in shells {
+        if taken.contains_key(&shell.element_id) {
+            let counts = stages.counts_mut(&shell.stream);
+            counts.no_declared_id -= 1;
+            counts.records += 1;
+            counts.id_from_enclosing_record += 1;
+            records.push(shell);
+        }
+    }
+    taken
+}
+
+/// The ElementId of each of `walls` that has one.
+fn wall_ids_of(walls: &[DecodedElement]) -> BTreeSet<u64> {
+    walls
+        .iter()
+        .filter_map(|wall| wall.id)
+        .map(u64::from)
+        .collect()
+}
+
 /// Give each wall the type its own native record names
 /// (`m_WallAttributesId`), with the name that type's record holds
 /// (`SymbolInfo.m_name`), in place of the one [`system_type_names_2023`] picks
@@ -260,11 +347,7 @@ fn attach_own_wall_types(
     walls: &mut [DecodedElement],
     wall_reads: &mut crate::native_walls::WallReads,
 ) {
-    let ids: BTreeSet<u64> = walls
-        .iter()
-        .filter_map(|wall| wall.id)
-        .map(u64::from)
-        .collect();
+    let ids = wall_ids_of(walls);
     let types = wall_reads.types(rf, &ids).unwrap_or_default();
     for wall in walls.iter_mut() {
         let Some((type_id, read)) = wall.id.and_then(|id| types.get(&u64::from(id))) else {
@@ -522,7 +605,7 @@ pub(super) fn type_and_family_names_2023(
 ///
 /// Counts what became of each frame in `stages` (#1389): a record that is not a
 /// placed instance, a placed instance with or without volume, a frame another
-/// replaces, a nested component and the frame kept.
+/// replaces and the frame kept.
 pub(super) fn select_newest_instance_records(
     records: Vec<crate::partition_element_records::PartitionElementRecord>,
     stages: &mut crate::partition_element_records_2023::RecordStages,
@@ -559,11 +642,6 @@ pub(super) fn select_newest_instance_records(
             }
         } else {
             stages.counts_mut(&record.stream).superseded += 1;
-        }
-    }
-    for id in nested_component_ids(&by_id) {
-        if let Some(record) = by_id.remove(&id) {
-            stages.counts_mut(&record.stream).nested_components += 1;
         }
     }
     for record in by_id.values() {

@@ -123,6 +123,50 @@ fn spline_segment(nodes: &[SplineNode], t: f64) -> (SplineNode, SplineNode) {
     (nodes[i], nodes[i + 1])
 }
 
+/// The point of a saved `GNurbSpline` (RE-311) at `t` and how fast it moves
+/// there, both in homogeneous coordinates, by de Boor's algorithm. `control`
+/// holds more than `degree` points and `knots` their count plus `degree + 1`,
+/// never falling (a clamped spline repeats its end knots), as [`Curve::read`]
+/// checks. The knot span is found by halving, for the reason
+/// [`spline_segment`] gives.
+fn nurbs_homogeneous(degree: usize, knots: &[f64], control: &[[f64; 4]], t: f64) -> [[f64; 4]; 2] {
+    let n = control.len();
+    // The last knot at or before `t`, kept within the curve's domain
+    // `knots[degree]..knots[n]`.
+    let span = knots[..n]
+        .partition_point(|knot| *knot <= t)
+        .saturating_sub(1)
+        .clamp(degree, n - 1);
+    let mut d = control[span - degree..=span].to_vec();
+    let mut speed = [0.; 4];
+    for r in 1..=degree {
+        if r == degree {
+            // The last two points, one step before they meet, give the derivative.
+            let width = knots[span + 1] - knots[span];
+            if width > 1e-300 {
+                speed = std::array::from_fn(|k| {
+                    (d[degree][k] - d[degree - 1][k]) * degree as f64 / width
+                });
+            }
+        }
+        for j in (r..=degree).rev() {
+            let i = span - degree + j;
+            let denominator = knots[i + degree - r + 1] - knots[i];
+            // A repeated knot leaves a span of no length, which takes no share.
+            let a = if denominator < 1e-300 {
+                0.
+            } else {
+                (t - knots[i]) / denominator
+            };
+            let previous = d[j - 1];
+            for (value, before) in d[j].iter_mut().zip(previous) {
+                *value = (1. - a) * before + a * *value;
+            }
+        }
+    }
+    [d[degree], speed]
+}
+
 #[derive(Debug, Clone)]
 pub enum Curve {
     /// RE-443: a null ruled-profile pointer's separately saved point.
@@ -156,9 +200,12 @@ pub enum Curve {
         nodes: Vec<SplineNode>,
         range: [f64; 2],
     },
-    /// Revit's `GNurbSpline`, read on the viewer's route alone.
+    /// Revit's `GNurbSpline` (RE-311): a rational B-spline of degree 1 to 5,
+    /// its control points held as `(w x, w y, w z, w)`.
     Nurbs {
-        curve: crate::nurbs_curve::NurbsCurve,
+        degree: usize,
+        knots: Vec<f64>,
+        control: Vec<[f64; 4]>,
         range: [f64; 2],
     },
     /// Revit's `GCylindricalHelix`, `center + radius (cos t x + sin t y) + rise t z`: an
@@ -272,15 +319,53 @@ impl Curve {
                 );
                 Ok(Self::Hermite { nodes, range })
             }
-            "GNurbSpline" if crate::native_parametric_mesh::on_viewer_route() => {
-                let curve = crate::nurbs_curve::NurbsCurve::read(&o.fields)?;
-                let range = range(&o.fields["m_endParams"], "NURBS range")?;
-                let [lo, hi] = curve.domain();
+            "GNurbSpline" => {
+                let degree = o.fields["m_Degree"].as_u64().context("spline degree")?;
+                // The export reads what it was measured on; the viewer, any degree met.
+                let viewer = crate::native_parametric_mesh::on_viewer_route();
+                let highest = if viewer { 9 } else { 5 };
+                ensure!((1..=highest).contains(&degree), "unsupported spline degree");
+                let degree = degree as usize;
+                // A closed spline is unmeasured, so the export refuses it.
                 ensure!(
-                    range[0] >= lo - 1e-9 && range[1] <= hi + 1e-9,
-                    "NURBS range outside its knots"
+                    viewer || o.fields["m_Closed"].as_bool() == Some(false),
+                    "closed spline profile is unmeasured"
                 );
-                Ok(Self::Nurbs { curve, range })
+                let knots = o.fields["m_Knots"]
+                    .as_array()
+                    .context("spline knots")?
+                    .iter()
+                    .map(|k| k.as_f64().filter(|k| k.is_finite()).context("spline knot"))
+                    .collect::<Result<Vec<_>>>()?;
+                let points = o.fields["m_ctrlPoints"]
+                    .as_array()
+                    .context("spline control points")?;
+                let mut control = Vec::with_capacity(points.len());
+                for c in points {
+                    let q = p(&c["m_Point"], "spline control point")?;
+                    let w = c["m_w"].as_f64().context("spline weight")?;
+                    ensure!(w.is_finite() && w > 0., "invalid spline weight");
+                    control.push([q[0] * w, q[1] * w, q[2] * w, w]);
+                }
+                ensure!(
+                    control.len() > degree && knots.len() == control.len() + degree + 1,
+                    "spline knot count"
+                );
+                ensure!(
+                    knots.windows(2).all(|w| w[1] >= w[0]),
+                    "spline knots decrease"
+                );
+                let range = range(&o.fields["m_endParams"], "spline range")?;
+                ensure!(
+                    range[0] >= knots[degree] - 1e-9 && range[1] <= knots[control.len()] + 1e-9,
+                    "spline range outside its knots"
+                );
+                Ok(Self::Nurbs {
+                    degree,
+                    knots,
+                    control,
+                    range,
+                })
             }
             "GCylindricalHelix" if crate::native_parametric_mesh::on_viewer_route() => {
                 let vector = |name: &str| p(&o.fields[name]["m_xyz"], name);
@@ -355,7 +440,18 @@ impl Curve {
                         + h11 * d * b.tangent[k]
                 })
             }
-            Self::Nurbs { curve, range } => curve.at(t.clamp(range[0], range[1])).0,
+            Self::Nurbs {
+                degree,
+                knots,
+                control,
+                range,
+            } => {
+                let t = t.clamp(range[0], range[1]);
+                // The weight is a sum of positive weights with shares that
+                // sum to one, so it is never zero.
+                let [h, _] = nurbs_homogeneous(*degree, knots, control, t);
+                [h[0] / h[3], h[1] / h[3], h[2] / h[3]]
+            }
             Self::Helix {
                 center,
                 x,
@@ -408,7 +504,16 @@ impl Curve {
                         + h11 * b.tangent[k]
                 })
             }
-            Self::Nurbs { curve, range } => curve.at(t.clamp(range[0], range[1])).1,
+            Self::Nurbs {
+                degree,
+                knots,
+                control,
+                range,
+            } => {
+                let t = t.clamp(range[0], range[1]);
+                let [h, speed] = nurbs_homogeneous(*degree, knots, control, t);
+                std::array::from_fn(|k| (speed[k] - speed[3] * h[k] / h[3]) / h[3])
+            }
             Self::Helix {
                 x,
                 y,
@@ -426,9 +531,21 @@ impl Curve {
     /// needs a vertex (a [`Curve::Nurbs`] of repeated knots, a polyline above all).
     pub(crate) fn corners(&self) -> Vec<f64> {
         match self {
-            Self::Nurbs { curve, range } => {
-                let mut corners = curve.corners();
-                corners.retain(|t| *t > range[0] && *t < range[1]);
+            Self::Nurbs {
+                degree,
+                knots,
+                control,
+                range,
+            } => {
+                // The knots as many times repeated as the degree, inside the domain.
+                let lo = range[0].max(knots[*degree]);
+                let hi = range[1].min(knots[control.len()]);
+                let mut corners: Vec<f64> = knots
+                    .windows(*degree)
+                    .filter(|w| w[0] == w[w.len() - 1] && w[0] > lo && w[0] < hi)
+                    .map(|w| w[0])
+                    .collect();
+                corners.dedup();
                 corners
             }
             _ => Vec::new(),
@@ -1201,5 +1318,24 @@ mod tests {
         // As fine over 16 whole turns, which 64 samples would take for a straight line.
         let turns = helix.spline_steps(0., 32. * std::f64::consts::PI, 0.001);
         assert!(turns > 31 * half - 32, "{turns}");
+    }
+
+    /// A polyline kept as a B-spline of degree 1 has a corner at each of its inner knots.
+    #[test]
+    fn a_spline_names_its_corners() {
+        let spline = |degree, knots: Vec<f64>, control: &[[f64; 3]]| Curve::Nurbs {
+            degree,
+            range: [knots[degree], knots[control.len()]],
+            knots,
+            control: control.iter().map(|p| [p[0], p[1], p[2], 1.]).collect(),
+        };
+        let points = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.]];
+        let polyline = spline(1, vec![0., 0., 1., 2., 2.], &points);
+        assert_eq!(polyline.corners(), [1.]);
+        assert_eq!(polyline.eval(1.), [1., 0., 0.]);
+        assert_eq!(polyline.eval(2.), [1., 1., 0.]);
+        let smooth = spline(2, vec![0., 0., 0., 1., 1., 1.], &points);
+        assert!(smooth.corners().is_empty());
+        assert_eq!(smooth.eval(1.), [1., 1., 0.]);
     }
 }

@@ -129,7 +129,12 @@
 # grids, axes and MEP systems pair and how many of those are Revit's, as numbers
 # beside fixed words, never a name or a GlobalId), those of
 # tools/re/door_operations_vs_ifc.py (RE-542: how many doors have which value of IFC's own
-# list of operations, never a Tag), and
+# list of operations, never a Tag), those of tools/re/groups_vs_ifc.py and
+# tools/re/assemblies_vs_ifc.py (RE-599, RE-600: how many model groups and assemblies pair and how
+# many of those hold what Revit's do, as numbers beside fixed words), the count lines of
+# tools/re/wall_axes_vs_ifc.py (RE-606: how many walls have an `Axis` on each side and how many
+# of those are Revit's, as numbers beside fixed words, never a Tag or a length), the language
+# the file was last saved in, as a three-letter code (RE-622), and
 # ifc.sha256, the hash of rvt-rs's own export; every other file is deleted.
 set -euo pipefail
 
@@ -208,11 +213,12 @@ for dir in "$RESULTS"/holdout-*/ "$RESULTS"/bimcollab-*/ "$RESULTS"/racadv-*/; d
       grep -E '^panel material source: (instance|type|ref) [A-Za-z0-9_]+ [][A-Za-z0-9_.]+ ([0-9a-f]{8}|-) present [0-9]+, equal [0-9]+, contains [0-9]+, different [0-9]+$' "$f" || true
     done
     # tools/re/bodies_by_class_vs_ifc.py: each class's counts and the total's, as
-    # numbers beside an IFC class name. The lines under the table name a Tag each
-    # and are dropped.
+    # numbers beside an IFC class name, and how many of a class's bodies that aren't
+    # the same are how far apart. The lines between name a Tag each and are dropped.
     for f in "$dir"bodies_by_class_vs_ifc.txt; do
       [ -f "$f" ] || continue
-      grep -E "^(Ifc[A-Za-z0-9]+|total) +[0-9]+ +[0-9]+ +([0-9]+\.[0-9]%|-)( +[0-9]+){5} +([0-9]+\.[0-9]{2}%|-)$" "$f" | sed -E 's/ +/ /g; s/^/bodies by class: /' || true
+      grep -E "^(Ifc[A-Za-z0-9]+|total) +[0-9]+ +[0-9]+ +([0-9]+\.[0-9]%|-)( +[0-9]+){6} +([0-9]+\.[0-9]{2}%|-)$" "$f" | sed -E 's/ +/ /g; s/^/bodies by class: /' || true
+      grep -E "^surfaces apart: (Ifc[A-Za-z0-9]+|total) [0-9]+: 1 mm [0-9]+, 5 mm [0-9]+, 50 mm [0-9]+, further [0-9]+$" "$f" || true
     done
     # What Revit's material for each element is against rvt-rs's (RE-82): counts
     # and IFC entity names only.
@@ -223,6 +229,16 @@ for dir in "$RESULTS"/holdout-*/ "$RESULTS"/bimcollab-*/ "$RESULTS"/racadv-*/; d
       # #1805: how a set differs, and the elements a shared Tag hides, as counts.
       grep -E "^different sets, how: (none|([a-zA-Z' -]+ [0-9]+(, )?)+)$" "$f" | sed 's/^/materials: /' || true
       grep -E "^elements sharing an earlier element's Tag, not compared, (rvt-rs|Revit) by entity: \{((')?Ifc[A-Za-z0-9]+(')?: [0-9]+(, )?)*\}$" "$f" | sed 's/^/materials: /' || true
+    done
+    # tools/re/body_styles_vs_ifc.py (RE-589): how many bodies carry Revit's surface
+    # styles, as counts beside an IFC class name, and the view the export's header
+    # names. It prints no style's name, and an
+    # element's Tag only when it's given a class, which Measure doesn't do.
+    for f in "$dir"body_styles_vs_ifc.txt; do
+      [ -f "$f" ] || continue
+      grep -E "^(surface styles in both files, by name|with another colour or transparency in Revit's export): [0-9]+$" "$f" | sed 's/^/body styles: /' || true
+      grep -E "^view of Revit's export: [A-Za-z0-9_., ]{1,60}$" "$f" | sed 's/^/body styles: /' || true
+      grep -E "^(Ifc[A-Za-z0-9]+|total)( +[0-9]+){8}$" "$f" | sed -E 's/ +/ /g; s/^/body styles: /' || true
     done
     # tools/re/unfilled_openings_vs_ifc.py (#1165): how many openings nothing
     # fills each side writes, by the class of the cutter and the host, and the
@@ -245,7 +261,7 @@ for dir in "$RESULTS"/holdout-*/ "$RESULTS"/bimcollab-*/ "$RESULTS"/racadv-*/; d
     done
     for f in "$dir"psets_vs_ifc.txt; do
       [ -f "$f" ] || continue
-      grep -E "^(Revit values on objects rvt-rs writes: [0-9]+; equal: [0-9]+; different: [0-9]+; missing: [0-9]+; rvt-rs values Revit does not write: [0-9]+|  (Pset|Qto)_[A-Za-z0-9]+\.[A-Za-z0-9]+: [0-9]+, equal [0-9]+, different [0-9]+, missing [0-9]+|  (Pset|Qto)_[A-Za-z0-9]+\.[A-Za-z0-9]+: [0-9]+, [0-9]+|  (Pset|Qto)_[A-Za-z0-9]+\.[A-Za-z0-9]+: [0-9]+|IFC4 properties IFC2X3's definitions do not have, which Revit's IFC2X3 export cannot write, not scored: [0-9]+|rvt-rs values Revit does not write, on objects Revit writes and on others:|values on a key that more than one object of Revit's export holds, scored against the object held, in the totals above \(#1576\): [0-9]+ on [0-9]+ such keys; equal [0-9]+, different [0-9]+, missing [0-9]+|values on a key that more than one object of Revit's export holds, whose objects hold different values, counted apart \(#1576\): [0-9]+ on [0-9]+ such keys|  on a repeated key, (Pset|Qto)_[A-Za-z0-9]+\.[A-Za-z0-9]+: [0-9]+ counted apart|IFC2X3 (lengths IFC4 holds as quantities|values also in an IFC4 set and scored there), not scored here: [0-9]+|IFC2X3 values no IFC4 set Revit's export writes holds, in rvt-rs's own set, not scored here: [0-9]+|Revit values known to be wrong, left out \(RE-235 §5\): (Pset|Qto)_[A-Za-z0-9]+\.[A-Za-z0-9]+ [0-9]+|Revit values the saved file does not decide, counted apart \(RE-277, #1193\): (Pset|Qto)_[A-Za-z0-9]+\.[A-Za-z0-9]+ [0-9]+|Revit values known to be wrong, left out \(RE-235 §5, RE-269\): (Pset|Qto)_[A-Za-z0-9]+\.[A-Za-z0-9]+ on [a-z ]+ [0-9]+|Revit values the project's own property set file places, out of scope \(RE-239\), not scored: [0-9]+|Revit values on openings rvt-rs does not write \(a door or wall cut in a further host, a curtain wall's or cabinet's cut\), not scored: [0-9]+|Revit's export writes no standard property set \(its setup, RE-239 §5\); rvt-rs values not scored: [0-9]+|rvt-rs values on openings Revit's export of this file lacks but its export of a sibling file holds, counted apart \(a pair inconsistency, RE-338\): [0-9]+ on [0-9]+ openings)$" "$f" | sed 's/^/psets: /' || true
+      grep -E "^(Revit values on objects rvt-rs writes: [0-9]+; equal: [0-9]+; different: [0-9]+; missing: [0-9]+; rvt-rs values Revit does not write: [0-9]+|  (Pset|Qto)_[A-Za-z0-9]+\.[A-Za-z0-9]+: [0-9]+, equal [0-9]+, different [0-9]+, missing [0-9]+|  (Pset|Qto)_[A-Za-z0-9]+\.[A-Za-z0-9]+: [0-9]+, [0-9]+|  (Pset|Qto)_[A-Za-z0-9]+\.[A-Za-z0-9]+: [0-9]+|IFC4 properties IFC2X3's definitions do not have, which Revit's IFC2X3 export cannot write, not scored: [0-9]+|rvt-rs values Revit does not write, on objects Revit writes and on others:|values on a key that more than one object of Revit's export holds, scored against the object held, in the totals above \(#1576\): [0-9]+ on [0-9]+ such keys; equal [0-9]+, different [0-9]+, missing [0-9]+|values on a key that more than one object of Revit's export holds, whose objects hold different values, counted apart \(#1576\): [0-9]+ on [0-9]+ such keys|  on a repeated key, (Pset|Qto)_[A-Za-z0-9]+\.[A-Za-z0-9]+: [0-9]+ counted apart|IFC2X3 (lengths IFC4 holds as quantities|values also in an IFC4 set and scored there), not scored here: [0-9]+|IFC2X3 values no IFC4 set Revit's export writes holds, in rvt-rs's own set, not scored here: [0-9]+|Revit values known to be wrong, left out \(RE-235 §5\): (Pset|Qto)_[A-Za-z0-9]+\.[A-Za-z0-9]+ [0-9]+|Revit values the saved file does not decide, counted apart \(RE-277, #1193\): (Pset|Qto)_[A-Za-z0-9]+\.[A-Za-z0-9]+ [0-9]+|Revit values known to be wrong, left out \(RE-235 §5, RE-269\): (Pset|Qto)_[A-Za-z0-9]+\.[A-Za-z0-9]+ on [a-z ]+ [0-9]+|Revit values the project's own property set file places, out of scope \(RE-239\), not scored: [0-9]+|Revit values on openings rvt-rs does not write \(a door or wall cut in a further host, a curtain wall's or cabinet's cut\), not scored: [0-9]+|Revit's export writes no standard property set \(its setup, RE-239 §5\); rvt-rs values not scored: [0-9]+|elements that Revit 2021's export gives an opening's common set instead of their own \(RE-602\), not scored: [0-9]+ Revit values, [0-9]+ rvt-rs values, on [0-9]+ elements|rvt-rs values on openings Revit's export of this file lacks but its export of a sibling file holds, counted apart \(a pair inconsistency, RE-338\): [0-9]+ on [0-9]+ openings)$" "$f" | sed 's/^/psets: /' || true
     done
     for f in "$dir"probe.txt "$dir"probe-*.txt; do
       [ -f "$f" ] || continue
@@ -274,7 +290,7 @@ for dir in "$RESULTS"/holdout-*/ "$RESULTS"/bimcollab-*/ "$RESULTS"/racadv-*/; d
       # names of the readers' lists, as numbers beside fixed words. Its `file`
       # line names the model's file and its `native:` line may carry an error
       # with an ElementId; both are dropped, and `exit N` stays.
-      grep -E '^(global-catalog [a-z-]+|compared records [0-9]+ decodes [0-9]+ full-ok [0-9]+ full-refused [0-9]+ mismatches [0-9]+ budget-stopped (true|false)|keep [A-Za-z0-9_,]* compared [0-9]+ mismatches [0-9]+|refused [A-Za-z0-9_]* [0-9]+|binding-context family-categories [0-9]+ symbol-families [0-9]+ same (true|false) ingest-refusals [0-9]+ same-refusals (true|false)|wall-facts compared [0-9]+ same (true|false)|plan-cache compared [0-9]+ mismatches [0-9]+|plan-cache limited compared [0-9]+ mismatches [0-9]+|plan-cache size peak-entries [0-9]+ peak-cost [0-9]+ clears [0-9]+|mismatch [a-z-]+ [A-Za-z0-9_]*)$' "$f" | sed 's/^/projected graphs: /' || true
+      grep -E '^(global-catalog [a-z-]+|compared records [0-9]+ decodes [0-9]+ full-ok [0-9]+ full-refused [0-9]+ mismatches [0-9]+ budget-stopped (true|false)|keep [A-Za-z0-9_,]* compared [0-9]+ mismatches [0-9]+|refused [A-Za-z0-9_]* [0-9]+|binding-context family-categories [0-9]+ symbol-families [0-9]+ same (true|false) ingest-refusals [0-9]+ same-refusals (true|false)|wall-facts compared [0-9]+ same (true|false)|plan-cache compared [0-9]+ mismatches [0-9]+|plan-cache limited compared [0-9]+ mismatches [0-9]+|plan-cache threads compared [0-9]+ mismatches [0-9]+|plan-cache size entries [0-9]+ cost [0-9]+|mismatch [a-z-]+ [A-Za-z0-9_]*)$' "$f" | sed 's/^/projected graphs: /' || true
       # probe_1854_global_id_census (#1854): per class, counts of GlobalIds, and
       # the number a file writes twice; never a GlobalId or a name.
       grep -E '^file (left|right) entities=[0-9]+ duplicates=[0-9]+$' "$f" || true
@@ -324,7 +340,7 @@ for dir in "$RESULTS"/holdout-*/ "$RESULTS"/bimcollab-*/ "$RESULTS"/racadv-*/; d
     done
     for f in "$dir"qtos_vs_ifc*.txt; do
       [ -f "$f" ] || continue
-      grep -E "^(Revit quantities on objects rvt-rs writes: [0-9]+; equal: [0-9]+; different: [0-9]+; missing: [0-9]+; rvt-rs quantities Revit does not write: [0-9]+|  Qto_[A-Za-z]+\.[A-Za-z]+: [0-9]+, equal [0-9]+, different [0-9]+, missing [0-9]+|walls whose curve and its cut-back curve differ, either of which Revit's export may write as their Length, counted apart \(RE-252\): [0-9]+|walls whose Length is rvt-rs's curve's: [0-9]+; Revit's Axis's: [0-9]+; neither: [0-9]+( \(none counted apart\))?|walls rvt-rs gives a Length and Revit's export does not, against the length of Revit's Axis \(within 1e-4 ft\): equal [0-9]+; differ [0-9]+; no Axis [0-9]+|walls the two exports give different types, their differing Width counted apart \(RE-253\): [0-9]+|walls the two exports give different types, their other differing wall quantities counted apart \(RE-253, RE-388\): [0-9]+|walls the two exports give different types whose record does not confirm rvt-rs's, their Width scored \(RE-253\): [0-9]+|values on a key that more than one object of Revit's export holds, counted apart \(#1576\): [0-9]+ of Revit's on [0-9]+ such keys, and [0-9]+ of rvt-rs's with none in the object held|  on a repeated key, Qto_[A-Za-z]+\.[A-Za-z]+: [0-9]+; against the object held: equal [0-9]+, different [0-9]+, missing [0-9]+|Revit's export writes no base quantities \(its setup's Export base quantities off, RE-242\): rvt-rs writes [0-9]+, which rvt-ifc --no-base-quantities leaves out|Revit values known to be wrong, left out \(RE-235 §5\): Qto_[A-Za-z]+\.[A-Za-z]+ [0-9]+|Revit quantities on openings rvt-rs does not write \(a door or wall cut in a further host, a curtain wall's or cabinet's cut, #1165\), not scored: [0-9]+|quantities with their own unit, not scored: rvt-rs [0-9]+, Revit [0-9]+|exit [0-9]+)$" "$f" || true
+      grep -E "^(Revit quantities on objects rvt-rs writes: [0-9]+; equal: [0-9]+; different: [0-9]+; missing: [0-9]+; rvt-rs quantities Revit does not write: [0-9]+|  Qto_[A-Za-z]+\.[A-Za-z]+: [0-9]+, equal [0-9]+, different [0-9]+, missing [0-9]+|walls whose curve and its cut-back curve differ, either of which Revit's export may write as their Length, counted apart \(RE-252\): [0-9]+|walls whose Length is rvt-rs's curve's: [0-9]+; Revit's Axis's: [0-9]+; neither: [0-9]+( \(none counted apart\))?|walls rvt-rs gives a Length and Revit's export does not, against the length of Revit's Axis \(within 1e-4 ft\): equal [0-9]+; differ [0-9]+; no Axis [0-9]+|quantities Revit's export writes twice with two values, counted apart \(RE-596\): Qto_[A-Za-z0-9]+\.[A-Za-z0-9]+ [0-9]+|gross quantities Revit's export writes without the holes in the profile, counted apart \(RE-620\): Qto_[A-Za-z0-9]+\.[A-Za-z0-9]+ [0-9]+|walls of several layers whose Length in Revit's export isn't that of their Axis there, which rvt-rs's is, counted apart \(RE-621\): [0-9]+|footprints of walls of several layers, which Revit's Reference View leaves out, counted apart \(RE-621\): [0-9]+; the Axis times the Width there: [0-9]+; less, as of a mitred wall: [0-9]+; more, or neither there, scored: [0-9]+|walls the two exports give different types, their differing Width counted apart \(RE-253\): [0-9]+|walls the two exports give different types, their other differing wall quantities counted apart \(RE-253, RE-388\): [0-9]+|walls the two exports give different types whose record does not confirm rvt-rs's, their Width scored \(RE-253\): [0-9]+|values on a key that more than one object of Revit's export holds, counted apart \(#1576\): [0-9]+ of Revit's on [0-9]+ such keys, and [0-9]+ of rvt-rs's with none in the object held|  on a repeated key, Qto_[A-Za-z]+\.[A-Za-z]+: [0-9]+; against the object held: equal [0-9]+, different [0-9]+, missing [0-9]+|Revit's export writes no base quantities \(its setup's Export base quantities off, RE-242\): rvt-rs writes [0-9]+, which rvt-ifc --no-base-quantities leaves out|Revit values known to be wrong, left out \(RE-235 §5\): Qto_[A-Za-z]+\.[A-Za-z]+ [0-9]+|Revit quantities on openings rvt-rs does not write \(a door or wall cut in a further host, a curtain wall's or cabinet's cut, #1165\), not scored: [0-9]+|quantities with their own unit, not scored: rvt-rs [0-9]+, Revit [0-9]+|exit [0-9]+)$" "$f" || true
       awk '/^largest differences/ { on = 1; next }
            on && $2 ~ /^Qto_[A-Za-z]+\.[A-Za-z]+:$/ && $6 + 0 != 0 {
              q = $2; sub(/:$/, "", q); a = $4; sub(/,$/, "", a)
@@ -352,11 +368,24 @@ for dir in "$RESULTS"/holdout-*/ "$RESULTS"/bimcollab-*/ "$RESULTS"/racadv-*/; d
     done
     for f in "$dir"grids_vs_ifc.txt; do
       [ -f "$f" ] || continue
-      grep -E "^grids: Revit [0-9]+, rvt-rs [0-9]+; same storey and axes [0-9]+, same GlobalId [0-9]+$|^grid axes: Revit [0-9]+, rvt-rs [0-9]+; same line [0-9]+, another line [0-9]+, only Revit's [0-9]+, only rvt-rs's [0-9]+; curved, not compared: Revit [0-9]+, rvt-rs [0-9]+$" "$f" || true
+      grep -E "^grids: Revit [0-9]+, rvt-rs [0-9]+; same storey and axes [0-9]+, same GlobalId [0-9]+$|^grid axes: Revit [0-9]+, rvt-rs [0-9]+; same line [0-9]+, another line [0-9]+, only Revit's [0-9]+, only rvt-rs's [0-9]+; arcs among them: Revit [0-9]+, rvt-rs [0-9]+; another curve, not compared: Revit [0-9]+, rvt-rs [0-9]+$" "$f" || true
     done
     for f in "$dir"systems_vs_ifc.txt; do
       [ -f "$f" ] || continue
       grep -E "^systems: Revit [0-9]+, rvt-rs [0-9]+; same GlobalId [0-9]+$|^systems the same by: ((name|ObjectType|class|PredefinedType|Reference|elements|ports) [0-9]+(, )?)+$|^system (elements|ports): Revit [0-9]+, only Revit's [0-9]+, only rvt-rs's [0-9]+$" "$f" || true
+    done
+    for f in "$dir"assemblies_vs_ifc.txt; do
+      [ -f "$f" ] || continue
+      grep -E "^assemblies: Revit [0-9]+, rvt-rs [0-9]+; same GlobalId [0-9]+$|^assemblies ([A-Z_]+|none) [0-9]+, the same by: ((name|ObjectType|PredefinedType|type|storey|parts) [0-9]+(, )?)+$|^assembly parts: Revit [0-9]+, only Revit's [0-9]+, of these in rvt-rs's file [0-9]+; only rvt-rs's [0-9]+, of these in Revit's file [0-9]+$" "$f" || true
+    done
+    for f in "$dir"wall_axes_vs_ifc.txt; do
+      [ -f "$f" ] || continue
+      grep -E "^wall axes: (of [0-9]+ walls in both files, Revit gives [0-9]+ an Axis and rvt-rs [0-9]+; only Revit [0-9]+, only rvt-rs [0-9]+|(line|arc|other), (the same|within 0\.001 ft|the same in plan, at another height|on the same line, longer or shorter|another line|of another kind): [0-9]+)$" "$f" || true
+      grep -E "^wall axes at (another height: Revit's is at (its body's foot|its storey|its body's foot and its storey|neither), (higher|lower) than here|another end: Revit's is further (in|out), and at the end of its body is (both|Revit's|rvt-rs's|neither)): [0-9]+$" "$f" || true
+    done
+    for f in "$dir"groups_vs_ifc.txt; do
+      [ -f "$f" ] || continue
+      grep -E "^model groups: Revit [0-9]+, rvt-rs [0-9]+; same GlobalId [0-9]+$|^model groups the same by: ((name|ObjectType|elements|openings|groups) [0-9]+(, )?)+$|^model group elements: Revit [0-9]+, only Revit's [0-9]+, of these in rvt-rs's file [0-9]+; only rvt-rs's [0-9]+, of these in Revit's file [0-9]+$|^model group openings: Revit [0-9]+, rvt-rs [0-9]+$" "$f" || true
     done
     for f in "$dir"door_operations_vs_ifc.txt; do
       [ -f "$f" ] || continue
@@ -365,8 +394,9 @@ for dir in "$RESULTS"/holdout-*/ "$RESULTS"/bimcollab-*/ "$RESULTS"/racadv-*/; d
     for f in "$dir"names_vs_ifc.txt; do
       [ -f "$f" ] || continue
       grep -E '^ +[0-9]+  (system family|family instance|[a-z ]+) \| Ifc[A-Za-z]+ \| Name (equal|differs) \| ObjectType (equal|differs)$' "$f" | sed 's/^/names: /' || true
-      # How an ObjectType that differs relates to Revit's (#1472), in fixed words.
-      grep -E "^ +[0-9]+  (system family|family instance|[a-z ]+) \\| Ifc[A-Za-z]+ \\| ObjectType pattern: (rvt-rs writes none|Revit writes none|case only|spacing or punctuation only|Revit's is the type part of rvt-rs's|rvt-rs's is the type part of Revit's|Revit's extends rvt-rs's|rvt-rs's extends Revit's|same family, other type|other family, same type|other)$" "$f" | sed 's/^/names: /' || true
+      # How an ObjectType that differs relates to Revit's (#1472), in fixed words and Revit's
+      # codes of languages (RE-622).
+      grep -E "^ +[0-9]+  (system family|family instance|[a-z ]+) \\| Ifc[A-Za-z]+ \\| ObjectType pattern: (rvt-rs writes none|Revit writes none|case only|spacing or punctuation only|Revit's is the type part of rvt-rs's|rvt-rs's is the type part of Revit's|Revit's extends rvt-rs's|rvt-rs's extends Revit's|same family, other type|other family, same type|same built-in family, in [A-Z/]{3,51} here and [A-Z/]{3,51} there|other)$" "$f" | sed 's/^/names: /' || true
     done
     for f in "$dir"layer_sets_vs_ifc.txt; do
       [ -f "$f" ] || continue
@@ -430,6 +460,9 @@ for dir in "$RESULTS"/holdout-*/ "$RESULTS"/bimcollab-*/ "$RESULTS"/racadv-*/; d
     for f in "$dir"box_bodies_vs_ifc.txt; do
       [ -f "$f" ] || continue
       grep -E "^(record-box bodies: [0-9]+; fill = Revit's body volume / its bounding box|Ifc[A-Za-z0-9]+ +[0-9]+( +[0-9]+){6} +([0-9]+\.[0-9]+|nan|-)|total +[0-9]+( +[0-9]+){6})$" "$f" | sed 's/^/box bodies: /' || true
+      # Why each stayed a box: an IFC class, a count and the words of rvt-rs's own
+      # `SavedMeshRefusal`, never a type or a Tag.
+      grep -E "^left a (record|turned) box: Ifc[A-Za-z0-9]+ [0-9]+: [A-Za-z0-9_ ;:,()'-]+$" "$f" | sed 's/^/box bodies: /' || true
     done
     for f in "$dir"saved_meshes_vs_ifc.txt; do
       [ -f "$f" ] || continue
@@ -496,6 +529,15 @@ for dir in "$RESULTS"/holdout-*/ "$RESULTS"/bimcollab-*/ "$RESULTS"/racadv-*/; d
       [ -f "$f" ] || continue
       grep -E '^(faces \(across\)|ends \(along\)), (axis-parallel|angled|curved): [0-9]+ walls; within [0-9. ft:]+; max [0-9.]+ ft$' "$f" | sed 's/^/wall bodies: /' || true
     done
+    # The language the file was last saved in (RE-622), as Revit's three-letter code: the names
+    # of built-in families follow it, and are English where it isn't read.
+    if [ -f "${dir}info.json" ]; then
+      python3 -I -c 'import json, re, sys
+locale = json.load(open(sys.argv[1])).get("locale")
+known = isinstance(locale, str) and re.fullmatch("[A-Z]{3}", locale)
+print("names: language last saved in: " + (locale if known else "not read" if not locale else "another form"))' \
+        "${dir}info.json" 2> /dev/null || echo "names: language last saved in: no info"
+    fi
     # Which source drew each body (#1534), as counts: a source name in a
     # restricted alphabet and a number, so a moved export can be attributed.
     if [ -f "${dir}diagnostics.json" ]; then

@@ -49,7 +49,11 @@ on (the maintainer, 2026-10-30, RE-288), so a member of the office the cache
 bucket does not hold is scored against it, and so are RE1 Architecture's
 (exporter 26.2), which the rule gives equal. The type objects' own values stay
 counted apart: rvt-rs writes none on a member type, a later exporter's
-IsElementExternal returning null for an element type.
+IsElementExternal returning null for an element type. The same cache gives a
+window or a building element proxy false after the first one of its type (RE-573,
+RE-576). Where a type shows both, its object false and one of its elements
+external, its other elements' false is counted apart where rvt-rs writes true, and
+the type object's is too (the maintainer, 2026-12-23).
 
 A key that more than one object of Revit's export holds (a wall it splits at its
 storeys keeps its ElementId as each piece's Tag, and two spaces with one Name share
@@ -272,6 +276,38 @@ def curtain_cache_values(f, out):
     }
 
 
+# The same cache on the elements that take their host's value (RE-573, RE-576).
+# The first one of a type in such an export has it, the type is then cached as
+# not external, and every later one of the type reads that.
+HOSTED_SETS = (
+    ("IfcWindow", "Pset_WindowCommon"),
+    ("IfcBuildingElementProxy", "Pset_BuildingElementProxyCommon"),
+)
+# `hosted_cache_values` of each file, by the path `properties` read.
+HOSTED_CACHE = {}
+
+
+def hosted_cache_values(f, out):
+    """The (object key, set, property) triples of `out` that can only be the
+    exporter's type cache's IsExternal: false on a window or proxy whose type's
+    object holds false too while another one of the type is external, and that
+    type object's own."""
+    found = set()
+    for entity, pset in HOSTED_SETS:
+        of_type = collections.defaultdict(set)
+        for product in f.by_type(entity):
+            key = key_of(product)
+            kind = ifcopenshell.util.element.get_type(product)
+            tag = getattr(kind, "Tag", None) if kind is not None else None
+            if key and tag:
+                of_type[f"type:{tag}"].add(key)
+        for kind, keys in of_type.items():
+            external = {key: (out.get((key, pset, "IsExternal")) or (None, None))[1] for key in keys | {kind}}
+            if external[kind] is False and True in external.values():
+                found |= {(key, pset, "IsExternal") for key, value in external.items() if value is False}
+    return found
+
+
 # What a project's own user-defined property set file places (RE-239), out of
 # W7's scope (the maintainer, 2026-10-26): in an IFC4 Reference View export,
 # revit-ifc's certified list of the sets that view creates
@@ -281,6 +317,27 @@ def curtain_cache_values(f, out):
 EXPORT_FILE_GLAZING = "Pset_DoorWindowGlazingType"
 EXPORT_FILE_OCCUPANCY = "Pset_SpaceOccupancyRequirements"
 GLAZED_ENTITIES = ("IfcDoor", "IfcWindow", "IfcDoorType", "IfcWindowType")
+
+
+def own_common_set(entity):
+    """The common property set of an element of class `entity`: `Pset_DoorCommon` for an `IfcDoor`."""
+    return f"Pset_{entity.removeprefix('Ifc').removesuffix('StandardCase')}Common"
+
+
+def swapped_with_opening(f, values, entities):
+    """The keys of the elements that an export by Revit 2021 gives an opening's common set instead of
+    their own (RE-602, #2053). In an export by any other version they count as missing."""
+    if not any(app.Version == "2021" for app in f.by_type("IfcApplication")):
+        return set()
+    held = collections.defaultdict(set)
+    for key, pset, _ in values:
+        if key in entities and not key.startswith("opening:"):
+            held[key].add(pset)
+    return {
+        key
+        for key, psets in held.items()
+        if "Pset_OpeningElementCommon" in psets and own_common_set(entities[key]) not in psets
+    }
 
 
 def export_file_values(f, out, entities):
@@ -424,7 +481,16 @@ def properties(path):
         return any(not same(values[0], v) for v in values[1:])
 
     PIECES_DISAGREE[path] = {triple for triple, by_owner in pieces.items() if disagree(by_owner)}
-    return out, objects, entities, ifc2x3, curtain_cache_values(f, out), export_file_values(f, out, entities)
+    HOSTED_CACHE[path] = hosted_cache_values(f, out)
+    return (
+        out,
+        objects,
+        entities,
+        ifc2x3,
+        curtain_cache_values(f, out),
+        export_file_values(f, out, entities),
+        swapped_with_opening(f, out, entities),
+    )
 
 
 def main(argv):
@@ -437,10 +503,9 @@ def main(argv):
     if len(args) != 2:
         print(__doc__, file=sys.stderr)
         return 2
-    (ours, our_objects, our_entities, _, _, _), (theirs, their_objects, their_entities, their_ifc2x3, their_cache, their_file) = (
-        properties(args[0]),
-        properties(args[1]),
-    )
+    ours, our_objects, our_entities, *_ = properties(args[0])
+    theirs, their_objects, their_entities, their_ifc2x3, their_cache, their_file, swapped = properties(args[1])
+    swapped = swapped & set(our_objects)
     disagree = set(PIECES_DISAGREE.get(args[1], ()))
     if their_ifc2x3:
         # A distribution element's IFC2X3 Reference is compared with the one
@@ -461,6 +526,7 @@ def main(argv):
     # values no one object stands for the key, so those are counted apart
     # (#1576).
     repeated = REPEATED_KEYS.get(args[1], set())
+    hosted_cache = HOSTED_CACHE.get(args[1], set())
     on_repeated = [0, 0, 0]
     pieces_apart = collections.Counter()
     pieces_apart_keys = set()
@@ -475,6 +541,7 @@ def main(argv):
     cache_defects = collections.Counter()
     unwritten_openings = collections.Counter()
     from_file = collections.Counter()
+    of_opening = 0
     for (key, pset, prop), value in sorted(theirs.items()):
         if key not in our_objects:
             if key.startswith("opening:"):
@@ -490,6 +557,14 @@ def main(argv):
         if (key, pset, prop) in their_cache:
             cache_defects[(pset, prop, "types" if key.startswith("type:") else "curtain members")] += 1
             continue
+        if (key, pset, prop) in hosted_cache:
+            # An element's counts only where rvt-rs writes the host's value, true: one it
+            # leaves out is missing, and one it has as false is equal.
+            on_type = key.startswith("type:")
+            mine = ours.get((key, pset, prop), "missing")
+            if (on_type and mine == "missing") or (not on_type and mine != "missing" and mine[1] is True):
+                cache_defects[(pset, prop, "types" if on_type else "elements after the first of a type")] += 1
+                continue
         if pset.startswith("quantities:"):
             as_quantities += 1
             continue
@@ -498,6 +573,9 @@ def main(argv):
             continue
         if pset.startswith("own:"):
             in_own_set += 1
+            continue
+        if key in swapped and pset == "Pset_OpeningElementCommon":
+            of_opening += 1
             continue
         if (pset, prop) in REVIT_DEFECTS:
             defects[(pset, prop)] += 1
@@ -549,6 +627,11 @@ def main(argv):
         if theirs and their_ifc2x3 and (key, pset, prop) not in theirs and not ifc2x3_holds(pset, prop)
     )
     extra -= sum(beyond_ifc2x3.values())
+    # The common set of its own that rvt-rs writes on an element of `swapped`.
+    of_its_own = {
+        (key, pset, prop) for key, pset, prop in ours if key in swapped and pset == own_common_set(their_entities[key])
+    }
+    extra -= sum(1 for k in of_its_own if (k[1], k[2]) not in beyond_ifc2x3)
     print(
         f"Revit values on objects rvt-rs writes: {totals[0]}; equal: {totals[1]}; "
         f"different: {totals[2]}; missing: {totals[3]}; rvt-rs values Revit does not write: {extra}"
@@ -584,6 +667,11 @@ def main(argv):
         )
         for (pset, prop), n in sorted(from_file.items()):
             print(f"  {pset}.{prop}: {n}")
+    if swapped:
+        print(
+            f"elements that Revit 2021's export gives an opening's common set instead of their own (RE-602),"
+            f" not scored: {of_opening} Revit values, {len(of_its_own)} rvt-rs values, on {len(swapped)} elements"
+        )
     if unwritten_openings:
         print(
             f"Revit values on openings rvt-rs does not write (a door or wall cut in a further host,"
@@ -611,7 +699,12 @@ def main(argv):
         print(f"IFC2X3 values no IFC4 set Revit's export writes holds, in rvt-rs's own set, not scored here: {in_own_set}")
     only = collections.defaultdict(lambda: [0, 0])
     for key, pset, prop in ours if theirs else ():
-        if (key, pset, prop) not in theirs and (pset, prop) not in beyond_ifc2x3 and key not in apart_objects:
+        if (
+            (key, pset, prop) not in theirs
+            and (pset, prop) not in beyond_ifc2x3
+            and key not in apart_objects
+            and (key, pset, prop) not in of_its_own
+        ):
             only[(pset, prop)][0 if key in their_objects else 1] += 1
     print("rvt-rs values Revit does not write, on objects Revit writes and on others:")
     for (pset, prop), (written, other) in sorted(only.items()):

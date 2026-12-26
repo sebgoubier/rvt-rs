@@ -19,8 +19,9 @@ pub const IFC_EXPORT_RELEASE_FIELD: &str = "m_ifc_export_release";
 
 /// The family Revit names its empty curtain panel type after (#309). Revit's
 /// IFC4 export leaves every panel of it out: all 24 on Snowdon Towers. The
-/// name is Revit's English one, so a file saved in another language keeps
-/// its empty panels. The panel type's unset material
+/// name is Revit's English one. The type's own record says it in every language
+/// ([`crate::native_instance_types::empty_panel_types`], RE-580), and this is for a
+/// file where that can't be read. The panel type's unset material
 /// ([`crate::partition_names::find_panel_type_materials`]) is only a
 /// cross-check, since a panel set to "By Category" may store no material
 /// either.
@@ -226,6 +227,12 @@ pub const FILLER_OPENING_FIELDS: [&str; 7] = [
     "m_filler_opening_height",
 ];
 
+/// Field, true where [`FILLER_OPENING_FIELDS`] hold the outline the element's own
+/// symbol cuts, placed by its own transform (RE-450). That's where Revit cuts it,
+/// so its record box has no say, as it has over one from its type's sizes and sill
+/// height (RE-593).
+pub const FILLER_OPENING_OWN_LOOP_FIELD: &str = "m_filler_opening_own_loop";
+
 /// How close a door's record box height must be to its type's Rough Height
 /// for the door to take its rough opening (RE-94), feet.
 pub const DOOR_ROUGH_HEIGHT_TOLERANCE_FEET: f64 = 1e-3;
@@ -345,6 +352,15 @@ pub const DRAWN_SIZE_FIELDS: [&str; 2] = ["m_drawn_symbol_width", "m_drawn_symbo
 /// Width and Height and no Area.
 pub const DOOR_WINDOW_AREA_REVIT_VERSIONS: &[u32] = &[2024, 2025, 2026];
 
+/// Releases whose own Revit export measured `Area` = Width times Height on a
+/// door or window whose drawn symbol's extents equal its type's (RE-612).
+/// Revit 2020's export of `original-door-window.rvt` measured eleven doors
+/// at 800 x 2100 mm and six windows at 1010 x 1010 mm. It covers no drawn
+/// symbol different from its type, and no other release: Revit 2022's
+/// exports of two held-out projects write another `Area` on all 29 of
+/// theirs.
+pub const DOOR_WINDOW_EQUAL_SIZE_AREA_REVIT_VERSIONS: &[u32] = &[2020];
+
 /// Field marking a door or window whose `Area` is left out
 /// ([`DOOR_WINDOW_AREA_REVIT_VERSIONS`]).
 pub const DRAWN_AREA_LEFT_OUT_FIELD: &str = "m_drawn_area_left_out";
@@ -382,22 +398,22 @@ pub const FURNITURE_RELEASE_FIELD: &str = "m_furniture_release";
 /// of its own or its type's, with the releases each is measured on (RE-419,
 /// #1713, revit-ifc's `IFCExportInfoPair`, CLEANROOM.md source 5):
 /// - furniture: [`FURNITURE_DEFAULT_REVIT_VERSIONS`];
-/// - roofs: 2024 to 2026, written so by Revit's export on the BIM4LCA files,
-///   the R2025 models and the held-out pairs (#1713's table: 25 roofs);
+/// - roofs: the same releases, written so by Revit's export on the BIM4LCA files,
+///   the R2025 models and the held-out pairs (#1713's table: 25 roofs), 2022's
+///   among them (RE-591);
 /// - stairs and stair flights: 2024 only, the BIM4LCA timber files (6 stairs,
 ///   4 flights). On 2025 and 2026 Revit's export gives every stair and flight
 ///   of the measured files a derived type rvt-rs already writes, so no file of
 ///   those releases exercises the default, and it is not taken there (RE-353).
 ///   The 2027 export leaves the value off roofs, stairs and flights (RE-427),
-///   and a 2022 file's export parameters are not read, as for furniture;
+///   and before 2024 the derived types aren't read;
 /// - building element proxies: 2024 to 2027, `NOTDEFINED` on every proxy of
 ///   every pair, 2027's included (RE-427);
-/// - railings: 2024 to 2026, `NOTDEFINED` on every railing of the measured files
+/// - railings: the same releases as furniture, `NOTDEFINED` on every railing of the measured files
 ///   that has no value of its own or its type's: the 8 of the BIM4LCA office
 ///   files, the 10 of the R2025 models 13 to 17 and the 2 of each held-out pair
-///   of 2024, 2025 and 2026 (#1713's 18 unset). The 2027 export writes none on
-///   a railing (RE-427), and a 2022 pair's export parameters are not read, so
-///   neither release takes the default;
+///   of 2022 (RE-591), 2024, 2025 and 2026 (#1713's 18 unset). The 2027 export writes none on
+///   a railing (RE-427), so that release doesn't take the default;
 /// - ramps: 2024 only, `NOTDEFINED` on the one ramp of each BIM4LCA housing file
 ///   (6 in all) that has no value of its own or its type's, where the office's
 ///   ramps carry one. The 2 ramps of Autodesk's Snowdon Towers 2024 sample
@@ -408,27 +424,56 @@ pub const FURNITURE_RELEASE_FIELD: &str = "m_furniture_release";
 /// - geographic elements: 2024 only, `NOTDEFINED` on the 3 elements of each
 ///   BIM4LCA terrain file (6 in all) that have no value, where the other 20 of
 ///   each file carry `USERDEFINED`. No other measured file and no held-out pair
-///   holds one in both exports (RE-353).
-pub const NOTDEFINED_DEFAULTS: [(&str, &[u32]); 8] = [
+///   holds one in both exports (RE-353);
+/// - light fixtures, system furniture, appliances, transport elements and what a duct,
+///   pipe or cable tray system is made of: [`EQUIPMENT_DEFAULT_RELEASES`] (RE-640).
+pub const NOTDEFINED_DEFAULTS: [(&str, &[u32]); 27] = [
     ("IFCFURNITURE", FURNITURE_DEFAULT_REVIT_VERSIONS),
-    ("IFCROOF", &[2024, 2025, 2026]),
+    ("IFCROOF", FURNITURE_DEFAULT_REVIT_VERSIONS),
     ("IFCSTAIR", &[2024]),
     ("IFCSTAIRFLIGHT", &[2024]),
     ("IFCBUILDINGELEMENTPROXY", &[2024, 2025, 2026, 2027]),
-    ("IFCRAILING", &[2024, 2025, 2026]),
+    ("IFCRAILING", FURNITURE_DEFAULT_REVIT_VERSIONS),
     ("IFCRAMP", &[2024]),
     ("IFCGEOGRAPHICELEMENT", &[2024]),
+    ("IFCLIGHTFIXTURE", EQUIPMENT_DEFAULT_RELEASES),
+    ("IFCSYSTEMFURNITUREELEMENT", EQUIPMENT_DEFAULT_RELEASES),
+    ("IFCELECTRICAPPLIANCE", EQUIPMENT_DEFAULT_RELEASES),
+    ("IFCTRANSPORTELEMENT", EQUIPMENT_DEFAULT_RELEASES),
+    ("IFCFIRESUPPRESSIONTERMINAL", EQUIPMENT_DEFAULT_RELEASES),
+    ("IFCAIRTERMINAL", EQUIPMENT_DEFAULT_RELEASES),
+    ("IFCDUCTSEGMENT", EQUIPMENT_DEFAULT_RELEASES),
+    ("IFCDUCTFITTING", EQUIPMENT_DEFAULT_RELEASES),
+    ("IFCPIPESEGMENT", EQUIPMENT_DEFAULT_RELEASES),
+    ("IFCPIPEFITTING", EQUIPMENT_DEFAULT_RELEASES),
+    ("IFCCABLECARRIERFITTING", EQUIPMENT_DEFAULT_RELEASES),
+    ("IFCMEDICALDEVICE", EQUIPMENT_DEFAULT_RELEASES),
+    ("IFCAUDIOVISUALAPPLIANCE", EQUIPMENT_DEFAULT_RELEASES),
+    ("IFCSWITCHINGDEVICE", EQUIPMENT_DEFAULT_RELEASES),
+    ("IFCCONTROLLER", EQUIPMENT_DEFAULT_RELEASES),
+    ("IFCPLATE", EQUIPMENT_DEFAULT_RELEASES),
+    ("IFCVALVE", EQUIPMENT_DEFAULT_RELEASES),
+    ("IFCALARM", EQUIPMENT_DEFAULT_RELEASES),
+    ("IFCBUILDINGELEMENTPART", EQUIPMENT_DEFAULT_RELEASES),
 ];
+
+/// Releases whose light fixtures, appliances, ducts, pipes and so on take `NOTDEFINED`
+/// where they have no predefined type of their own or their type's (RE-640): Revit's IFC4
+/// exports of eight files of 2024 and 2026, by its versions 24.0 to 26.5, write it on every
+/// one of them. The exporters of 2017 and 2019 wrote none, so an older file's have none.
+pub const EQUIPMENT_DEFAULT_RELEASES: &[u32] = &[2024, 2025, 2026];
 
 /// Releases whose furniture and casework take `NOTDEFINED` where they have no
 /// predefined type of their own or their type's (RE-419): 2024 (the BIM4LCA
 /// housing and office) and the held-out house and office pairs of 2024, 2025
-/// and 2026 are written it by Revit's export on every such element. The 2022
-/// pair is too, but a 32-bit release does not read the export parameters, so a
-/// 2022 file could not tell an element with an "IFC Predefined Type" from one
-/// without, and none is written there. The two 2027 pairs write none on any
-/// furniture, stair, slab or member.
-pub const FURNITURE_DEFAULT_REVIT_VERSIONS: &[u32] = &[2024, 2025, 2026];
+/// and 2026 are written it by Revit's export on every such element. So are the 2022
+/// pair's, and up to that release the parameters that set one are read by their names
+/// ([`NAMED_EXPORT_PARAMETER_REVIT_VERSIONS`], RE-591). Revit 2023 has built-in ones that aren't
+/// read, so a file of it can't tell an element with a type from one without. The two 2027 pairs
+/// write none on any furniture, stair, slab or member.
+pub const FURNITURE_DEFAULT_REVIT_VERSIONS: &[u32] = &[
+    2015, 2016, 2017, 2018, 2019, 2020, 2021, 2022, 2024, 2025, 2026,
+];
 
 /// Releases a door's or window's cut loop is measured on (RE-215): 2024
 /// (Core Interior) and 2025 (RE1 Architecture, the R2025 models). 2026 and
@@ -504,6 +549,10 @@ pub const RAMP_CONTAINER_FIELD: &str = "m_ramp_container";
 /// flight's `Qto_RampFlightBaseQuantities.Width`.
 pub const RAMP_WIDTH_FIELD: &str = "m_ramp_width";
 
+/// Field set on a roof of sloped glazing that has its panels and mullions as parts (RE-571): it
+/// has no body of its own.
+pub const GLAZED_ROOF_FIELD: &str = "m_glazed_roof";
+
 /// Classes that aggregate parts instead of carrying a body of their own.
 pub const AGGREGATE_WHOLE_CLASSES: &[&str] = &["Stair", CURTAIN_WALL_CLASS];
 
@@ -540,10 +589,6 @@ pub const STAIR_PART_CLASSES: &[&str] = &["StairsRun", "StairsLanding", "StairsS
 /// it `Family:Type:ElementId`: a stair and its parts (RE-65), and a sub-division
 /// of a toposolid (RE-524).
 pub const ELEMENT_NAME_FIELD: &str = "m_element_name";
-
-/// What Revit's export names a sub-division of a toposolid by, before its
-/// ElementId, and refers to it as (RE-524).
-pub const SUB_DIVISION_NAME: &str = "Sub-Division";
 
 /// Value of [`FAMILY_NAME_SOURCE_FIELD`] for a stair component's family,
 /// read from its type's construction flag (RE-65).
@@ -633,6 +678,10 @@ pub const WALL_JOIN_LAYER_REACH_FIELDS: [&str; 2] = [
 /// RE-556).
 pub const WALL_JOIN_LAYER_BAND_FIELDS: [&str; 2] =
     ["m_wall_join_start_layer_band", "m_wall_join_end_layer_band"];
+
+/// Field holding the lowest and the highest height of each of a wall's layers, exterior first,
+/// model feet, where they aren't all as high (RE-564).
+pub const WALL_LAYER_HEIGHTS_FIELD: &str = "m_wall_layer_heights";
 
 /// Fields holding, at an angled join, how far past the start and the end of
 /// its centreline each of a wall's layers reaches along its exterior-side
@@ -861,6 +910,10 @@ pub const LANDING_BODY_BOTTOM_FIELD: &str = "m_landing_body_bottom";
 /// Top, feet, of a stair landing's body (#824).
 pub const LANDING_BODY_TOP_FIELD: &str = "m_landing_body_top";
 
+/// Field saying that a stair landing is level, on one that isn't drawn from
+/// the two fields above, but from the shape Revit saved for it (RE-604).
+pub const LEVEL_LANDING_FIELD: &str = "m_level_landing";
+
 /// [`crate::element_record_plan_profiles::PLAN_PROFILE_SOURCE_FIELD`] of a
 /// landing outline read from the lines in its own element data (#824).
 pub const LANDING_OUTLINE_SOURCE: &str = "partition_landing_lines";
@@ -906,12 +959,29 @@ pub const STAIR_TYPE_FIELD: &str = "m_stair_type";
 /// of the `FamInstCurveDriver` in its native record (W7, RE-276).
 pub const BEAM_ROTATION_FIELD: &str = "m_beam_cross_section_rotation";
 
+/// Field holding a framing element's `Roll` as Revit's export writes it, radians: its
+/// Cross-Section Rotation parameter, from the rotation its record stores (RE-590).
+pub const BEAM_ROLL_FIELD: &str = "m_beam_roll";
+
+/// Field holding a framing element's length as Revit's export writes it, feet: the one that its
+/// drawing symbol stores, or that of its own curve (RE-590).
+pub const BEAM_LENGTH_FIELD: &str = "m_beam_length";
+
 /// Field holding a framing instance's structural usage: the `m_structUsage` of
 /// its `FamilyInstance` in its native record (`InsertableInst`, a 4-byte
 /// integer, #1841). Which value is which usage is read from files, not from the
 /// API's enumeration: [`crate::ifc::category_map::HORIZONTAL_BRACING_USAGE`] and
 /// [`crate::ifc::category_map::BRACE_USAGE`] are the values observed to move a class.
 pub const STRUCT_USAGE_FIELD: &str = "m_struct_usage";
+
+/// Marks a framing instance that Revit placed as an ordinary object: its record's
+/// `m_structType` and `m_structUsage` are both 0 (RE-641), on [`NOT_STRUCTURAL_REVIT_VERSIONS`].
+pub const NOT_STRUCTURAL_FIELD: &str = "m_not_structural";
+
+/// Releases on which a framing instance is held to be no beam: those whose exports show it.
+/// Revit 2015 wrote the 91 of a held-out project as `IfcBeam`, and no export says what a
+/// later release makes of one in a file from before 2024.
+pub const NOT_STRUCTURAL_REVIT_VERSIONS: std::ops::RangeInclusive<u32> = 2024..=2027;
 
 /// Releases on which a horizontal bracing's type object is written with the
 /// `PredefinedType` `BRACE` (#1841): Revit 2027, a reporter's structural model
@@ -927,12 +997,14 @@ pub const BRACE_TYPE_FIELD: &str = "m_brace_type";
 /// ([`STRUCT_USAGE_FIELD`]) gives its class (RE-507): Revit 2026's IFC4
 /// export of `rst_basic`'s own 2026 save writes each of its 198 framing
 /// instances with usage 4 as `IfcBeam` `JOIST` and each of its 102 with usage
-/// 5 as `IfcMember` `PURLIN`, by Tag, and on their types. Revit
-/// 2024 cannot open a 2026 save, so a 2026 exporter's is the only export such
-/// a save has; Revit 2024's exports of earlier saves write them `BEAM`. No
-/// export of a 2025 or 2027 save is held, so neither release is taken
-/// (RE-461).
-pub const USAGE_CLASS_REVIT_VERSIONS: &[u32] = &[2026];
+/// 5 as `IfcMember` `PURLIN`, by Tag, and on their types, and Revit 2025's
+/// (25.4) export of Snowdon Towers Structural's 2025 save writes its 602 with
+/// usage 4 and its 25 with usage 5 so too (RE-507 §8). Revit 2024 cannot open
+/// a 2025 or later save, so a 2025 or later exporter's is the only export such
+/// a save has; Revit 2024's exports of earlier saves write them `BEAM`. Revit
+/// 2027's exports of `rst_basic`, `rac_advanced` and `rst_advanced` of 2027
+/// write their 247 with usage 4 and 102 with usage 5 so too (RE-507 §8).
+pub const USAGE_CLASS_REVIT_VERSIONS: &[u32] = &[2025, 2026, 2027];
 
 /// Field marking a framing instance on one of [`USAGE_CLASS_REVIT_VERSIONS`].
 pub const USAGE_CLASS_RELEASE_FIELD: &str = "m_usage_class_release";
@@ -1040,6 +1112,25 @@ pub const DUCT_NORMAL_FIELDS: [&str; 3] = ["m_duct_normal_x", "m_duct_normal_y",
 /// gives them and its justification is centred (RE-371).
 pub const DUCT_OFFSET_FIELDS: [&str; 2] = ["m_duct_offset_start", "m_duct_offset_end"];
 
+/// Fields holding what a pipe's own record gives of Revit's `Constraints`
+/// (RE-610), feet, where its justification is centred and its reference level
+/// is named: its Start and End Middle Elevation above that level
+/// (`m_dOffsetStart`, `m_dOffsetEnd`), its outer and inner diameters
+/// (`PipeDomainDesignPropertyManager`), and the run and rise of its line from
+/// its start to its end.
+pub const PIPE_ELEVATION_FIELDS: [&str; 6] = [
+    "m_pipe_offset_start",
+    "m_pipe_offset_end",
+    "m_pipe_record_outer_diameter",
+    "m_pipe_record_inner_diameter",
+    "m_pipe_run",
+    "m_pipe_rise",
+];
+
+/// Field holding whether a pipe's Middle Elevation is its end's rather than its
+/// start's (`m_iEndReference` 1, RE-610).
+pub const PIPE_MIDDLE_AT_END_FIELD: &str = "m_pipe_middle_at_end";
+
 /// Field holding a duct's taps, where its own record drew it along its line
 /// (RE-371): a vector of `[connector index, parameter]` pairs, each a
 /// connector its `SegmentConnectorPosition` puts between the line's start
@@ -1069,6 +1160,11 @@ pub const TYPE_FUNCTION_FIELD: &str = "m_type_function";
 pub const NATIVE_NAMED_PARAMETER_REVIT_VERSIONS: &[u32] =
     &[2015, 2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023];
 
+/// Releases whose elements' class and predefined type are set by parameters of the user's own,
+/// read by their names (RE-591): Revit 2015 to 2022. Revit 2023 has built-in ones for it
+/// ([`crate::partition_ifc_export_overrides::IFC_EXPORT_ELEMENT_AS`]).
+pub const NAMED_EXPORT_PARAMETER_REVIT_VERSIONS: std::ops::RangeInclusive<u32> = 2015..=2022;
+
 /// Releases whose walls' native type Function is measured (RE-185, RE-193;
 /// 2015 to 2023 against the same projects saved by a later release and
 /// against BIMcollab's and modelo_bim's exports, RE-283; 2026 and 2027
@@ -1094,8 +1190,9 @@ pub const IS_EXTERNAL_FIELD: &str = "m_is_external";
 
 /// Classes whose `IsExternal` Revit's exporter takes from their type's
 /// Function, so one whose Function is not read gets none: a value calculated
-/// without it would be a guess (fail closed). A window's host does not give
-/// it: on the R2025 models the host wall's value is Revit's on 6 of 18.
+/// without it would be a guess (fail closed). A window's type has no Function,
+/// and its host gives it one after this (RE-576). A building pad's type has none
+/// either and a pad has no host, so it isn't here: it takes the last step (RE-582).
 pub(super) const IS_EXTERNAL_FUNCTION_CLASSES: &[&str] = &[
     "Wall",
     CURTAIN_WALL_CLASS,
@@ -1103,7 +1200,6 @@ pub(super) const IS_EXTERNAL_FUNCTION_CLASSES: &[&str] = &[
     "Door",
     "Window",
     "Floor",
-    "BuildingPad",
 ];
 
 /// Classes whose `IsExternal` is not established: on the BIM4LCA office
@@ -1112,16 +1208,14 @@ pub(super) const IS_EXTERNAL_FUNCTION_CLASSES: &[&str] = &[
 pub(super) const IS_EXTERNAL_UNKNOWN_CLASSES: &[&str] = &["CurtainWallMullion", "CurtainWallPanel"];
 
 /// Classes whose `IsExternal` is calculated as not external, the last step of
-/// RE-193's calculation, on the releases that read elements from their
-/// element records ([`crate::partition_element_records_2023`], Revit 2015 to
-/// 2023), where no parameter or type Function says otherwise (RE-285). Only
-/// the classes measured against a Revit export of such a release: the
-/// structural framing and columns of BIMcollab's Revit 2015 example and of
-/// modelo_bim. Any other class gets none there, but for a family instance of
-/// the Structural Foundations category, which takes the same last step in its
-/// own call once its native class is read (#2336): measured on modelo_bim's 4
-/// foundation slabs against Revit 2023's export, and on `rst_advanced`'s 2019
-/// save against Revit 24.3's and 26.5's, which upgrade it on opening.
+/// RE-193's calculation, on the releases before 2015, whose native records are
+/// not read for it, where no parameter or type Function says otherwise (RE-285):
+/// the structural framing and columns of BIMcollab's Revit 2015 example and of
+/// modelo_bim. From 2015 on every class takes that step as on 2024 (RE-582), a
+/// family instance of the Structural Foundations category in its own call once
+/// its native class is read (#2336): measured on modelo_bim's 4 foundation slabs
+/// against Revit 2023's export, and on `rst_advanced`'s 2019 save against Revit
+/// 24.3's and 26.5's, which upgrade it on opening.
 pub(super) const IS_EXTERNAL_LAST_STEP_RECORD_CLASSES: &[&str] =
     &["StructuralColumn", "StructuralFraming"];
 
@@ -1178,22 +1272,18 @@ pub const WALL_TOP_JOIN_RECORD_REVIT_VERSIONS: &[u32] =
     &[2015, 2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023];
 
 /// Releases whose walls' `LoadBearing` is written from the Structural box and
-/// usage of their native record (RE-429): the box is set on walls of Revit
-/// 2024 files alone among the models Measure holds, so the rule's true is
-/// measured there, and the walls of the 2018 to 2023 and 2025 to 2027 models it
-/// holds are false in Revit's exports with the box unset. The 2015 to 2023
-/// records are not read for it.
-pub const WALL_LOAD_BEARING_REVIT_VERSIONS: &[u32] = &[2024, 2025, 2026, 2027];
+/// usage of their native record (RE-429, RE-582): of the 47 walls of `rac_basic`
+/// the 2015 and 2018 saves have the box set on the 11 that are load bearing in
+/// Revit's export of its 2024 save, and on no other.
+pub const WALL_LOAD_BEARING_REVIT_VERSIONS: &[u32] = &[
+    2015, 2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025, 2026, 2027,
+];
 
 /// Field set on a wall whose native record holds no `JoinToRoofGStep`,
 /// `CutPairGStep` or `WallCutoutGStep`
 /// ([`crate::native_walls::native_walls_and_top_joins`], RE-266): its body
 /// is as tall as Revit's, and Revit's export writes that as its `Height`.
 pub const WALL_UNCUT_FIELD: &str = "m_wall_uncut";
-
-/// Field marking a wall whose angled body must be the rectangle its record box
-/// closes on, on the releases with no cross-section word (RE-364).
-pub const WALL_AXIS_BOX_MUST_CLOSE_FIELD: &str = "m_wall_axis_box_must_close";
 
 /// Field holding, as a vector of ElementIds, the elements a wall's top join
 /// (`JoinToRoofGStep` with `m_baseOrTop` 1) and its `CutPairGStep`s name
@@ -1259,7 +1349,7 @@ pub const DUCT_SHAPE_FIELD: &str = "m_duct_shape";
 
 /// The classes of the family instances whose connectors are read for joins:
 /// the MEP categories, whose families carry connectors.
-pub(super) const JOINED_CLASSES: [&str; 20] = [
+pub(super) const JOINED_CLASSES: [&str; 27] = [
     "DuctFitting",
     "PipeFitting",
     "DuctTerminal",
@@ -1280,6 +1370,13 @@ pub(super) const JOINED_CLASSES: [&str; 20] = [
     "ConduitFitting",
     "SpecialtyEquipment",
     "FoodServiceEquipment",
+    "MedicalEquipment",
+    "FireProtection",
+    "AudioVisualDevice",
+    "SecurityDevice",
+    "NurseCallDevice",
+    "TelephoneDevice",
+    "MechanicalControlDevice",
 ];
 
 /// Where a curtain grid's element data names its curtain wall, as a `u64`

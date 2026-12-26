@@ -52,7 +52,7 @@ impl Mesh {
         self.triangles.is_empty()
     }
 
-    fn append(&mut self, other: Mesh) {
+    pub(super) fn append(&mut self, other: Mesh) {
         let Ok(base) = u32::try_from(self.vertices.len()) else {
             return;
         };
@@ -132,6 +132,12 @@ impl Placement {
             self.origin[1] + self.sin * p[0] + self.cos * p[1],
             self.origin[2] + p[2],
         ]
+    }
+
+    /// A point in model coordinates in the element's own.
+    pub(crate) fn local(&self, p: [f64; 3]) -> [f64; 3] {
+        let [x, y, up] = [0, 1, 2].map(|axis| p[axis] - self.origin[axis]);
+        [self.cos * x + self.sin * y, self.cos * y - self.sin * x, up]
     }
 }
 
@@ -706,7 +712,7 @@ pub fn extrusion_rings(extrusion: &Extrusion) -> Option<(Ring, Vec<Ring>)> {
 /// The prism of `section` between two copies of it: `at(point, 0.0)` and
 /// `at(point, 1.0)`. `at` must keep orientation (a right-handed map), so
 /// the second copy faces away from the first.
-fn prism(section: &Section, at: impl Fn(Point2, f64) -> [f64; 3]) -> Mesh {
+pub(super) fn prism(section: &Section, at: impl Fn(Point2, f64) -> [f64; 3]) -> Mesh {
     let mut mesh = Mesh::default();
     let n = section.cap_points.len() as u32;
     for t in [0.0, 1.0] {
@@ -1094,7 +1100,7 @@ pub fn clip_ring_to_band(ring: &[Point2], normal: [f64; 2], lo: f64, hi: f64) ->
 /// whose layers end on different lines, RE-71) leaves zero-width spikes
 /// along those edges, out to where the neighbouring layer ends; they draw
 /// nothing but carry vertices at the wrong length.
-fn without_spikes(mut ring: Ring) -> Ring {
+pub(super) fn without_spikes(mut ring: Ring) -> Ring {
     let mut index = 0;
     while ring.len() > 2 && index < ring.len() {
         let previous = ring[(index + ring.len() - 1) % ring.len()];
@@ -1163,8 +1169,8 @@ pub fn layered_extrusion_meshes(
 /// A stepped wall's body (RE-320): a [`SolidShape::Compound`] of the wall's
 /// plan to a height and pieces of that plan standing on it, cut into its
 /// layers like [`layered_extrusion_meshes`] cuts an extrusion. The layers are
-/// laid across the first item's plan, and every piece is clipped to them.
-/// `None` for any other shape.
+/// laid across all the items' plans together, since not each need have every layer
+/// (RE-564), and every piece is clipped to them. `None` for any other shape.
 pub fn layered_stepped_meshes(
     shape: &SolidShape,
     exterior: [f64; 2],
@@ -1178,19 +1184,6 @@ pub fn layered_stepped_meshes(
     };
     let (plan, holes) = extrusion_rings(base)?;
     if !holes.is_empty() || plan.len() < 3 || widths.is_empty() {
-        return None;
-    }
-    let (min, max) = plan
-        .iter()
-        .map(|p| p.0 * exterior[0] + p.1 * exterior[1])
-        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), s| {
-            (lo.min(s), hi.max(s))
-        });
-    let total: f64 = widths.iter().sum();
-    if !total.is_finite()
-        || total <= 0.0
-        || ((max - min) - total).abs() > LAYER_THICKNESS_TOLERANCE_FEET
-    {
         return None;
     }
     let mut parts: Vec<(Ring, f64, f64)> = vec![(plan, 0.0, base.height_feet)];
@@ -1217,6 +1210,20 @@ pub fn layered_stepped_meshes(
     if parts
         .iter()
         .any(|(_, z, height)| !(z.is_finite() && height.is_finite() && *height > 0.0))
+    {
+        return None;
+    }
+    let (min, max) = parts
+        .iter()
+        .flat_map(|(ring, ..)| ring)
+        .map(|p| p.0 * exterior[0] + p.1 * exterior[1])
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), s| {
+            (lo.min(s), hi.max(s))
+        });
+    let total: f64 = widths.iter().sum();
+    if !total.is_finite()
+        || total <= 0.0
+        || ((max - min) - total).abs() > LAYER_THICKNESS_TOLERANCE_FEET
     {
         return None;
     }

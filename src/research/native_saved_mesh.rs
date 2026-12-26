@@ -1,5 +1,6 @@
 //! Tessellation of bounded saved planar and cylindrical BRep faces. No application or vendor runtime.
 use crate::graph_value::Fv;
+use crate::native_graphics_traversal::Placed;
 use crate::native_parameters::ObjectGraph;
 use crate::viewer_density;
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -8,7 +9,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 pub(crate) mod level_faces;
-#[cfg(feature = "unstable-research")]
 mod planar_corner;
 pub(crate) mod recovery;
 
@@ -1764,6 +1764,16 @@ fn face_loops(g: &ObjectGraph, index: &PointerIndex<'_>, face: usize) -> Result<
     Ok(loops)
 }
 
+/// Whether a `GNurbSpline` draws the surface `si` (RE-311): it's turned about an axis, or one
+/// of the two that a ruled surface runs between.
+fn has_spline_profile(g: &ObjectGraph, index: &PointerIndex<'_>, si: usize) -> bool {
+    let fields = &g.objects[si].fields;
+    ["m_pProfileCurve", "m_pProfileCurve1", "m_pProfileCurve2"]
+        .iter()
+        .filter_map(|name| index.resolve(si, fields.get(name)?).ok()?)
+        .any(|curve| g.objects[curve].class_name == "GNurbSpline")
+}
+
 /// Whether the edge `e`'s face other than `face` is a spline (`HermiteSurf`).
 fn leads_to_spline(
     g: &ObjectGraph,
@@ -2810,6 +2820,196 @@ fn plane_regions_tile(
         Vec::new()
     })
 }
+/// Whether the meshes of a planar face's regions tile the mesh of the face
+/// itself: every region lies inside the face (the area it shares with the
+/// face's triangles equals its own), no two regions share area, and their
+/// areas add up to the face's. The triangles are projected onto the parent
+/// surface's plane, so their number, not their ring count, sets the work.
+fn region_meshes_tile(
+    parent: &FaceMesh,
+    regions: &[FaceMesh],
+    origin: [f64; 3],
+    x: [f64; 3],
+    y: [f64; 3],
+) -> bool {
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let length = |v: [f64; 3]| dot(v, v).sqrt();
+    let x_length = length(x);
+    let y_length = length(y);
+    if !x_length.is_finite() || !y_length.is_finite() || x_length <= 1e-12 || y_length <= 1e-12 {
+        return false;
+    }
+    let u = x.map(|value| value / x_length);
+    let y_along_u = dot(y, u);
+    let y_orthogonal = std::array::from_fn(|k| y[k] - u[k] * y_along_u);
+    let y_orthogonal_length = length(y_orthogonal);
+    if !y_orthogonal_length.is_finite() || y_orthogonal_length <= 1e-12 {
+        return false;
+    }
+    let v = y_orthogonal.map(|value| value / y_orthogonal_length);
+    let project = |p: [f64; 3]| -> [f64; 2] {
+        let d = std::array::from_fn(|k| p[k] - origin[k]);
+        [dot(d, u), dot(d, v)]
+    };
+    let triangles = |mesh: &FaceMesh| -> Option<Vec<Triangle>> {
+        let mut out = Vec::with_capacity(mesh.triangles.len());
+        for t in &mesh.triangles {
+            let a = *mesh.vertices.get(t[0] as usize)?;
+            let b = *mesh.vertices.get(t[1] as usize)?;
+            let c = *mesh.vertices.get(t[2] as usize)?;
+            let mut triangle = [project(a), project(b), project(c)];
+            if cross(triangle[0], triangle[1], triangle[2]) < 0. {
+                triangle.swap(1, 2);
+            }
+            out.push(triangle);
+        }
+        Some(out)
+    };
+    let triangle_area = |t: &Triangle| cross(t[0], t[1], t[2]).abs() / 2.;
+    let Some(parent_triangles) = triangles(parent) else {
+        return false;
+    };
+    let parent_area: f64 = parent_triangles.iter().map(triangle_area).sum();
+    if !parent_area.is_finite() || parent_area <= 0. {
+        return false;
+    }
+    let tolerance = 1e-7;
+    let area_tolerance = tolerance * parent_area.max(1e-6);
+    let mut tiles: Vec<Vec<Triangle>> = Vec::with_capacity(regions.len());
+    let mut covered = 0.;
+    let mut work = 0usize;
+    for region in regions {
+        let Some(tile) = triangles(region) else {
+            return false;
+        };
+        let own_area: f64 = tile.iter().map(triangle_area).sum();
+        if !own_area.is_finite() {
+            return false;
+        }
+        let Ok(inside) = shared_area_of(&tile, &parent_triangles, &mut work) else {
+            return false;
+        };
+        if (inside - own_area).abs() > area_tolerance {
+            return false;
+        }
+        covered += own_area;
+        tiles.push(tile);
+    }
+    for (i, a) in tiles.iter().enumerate() {
+        for b in &tiles[i + 1..] {
+            match shared_area_of(a, b, &mut work) {
+                Ok(shared) if shared <= area_tolerance => {}
+                _ => return false,
+            }
+        }
+    }
+    (covered - parent_area).abs() <= area_tolerance
+}
+/// A planar face as a whole, with the meshes of its regions, where those carry
+/// render styles other than its own and tile it. The regions may each hold several
+/// rings (for example a trim with a hole beside the region that fills it),
+/// so the split is proven on their triangles rather than on one ring each.
+/// `None` leaves the face to [`face_indexed`]: it has no regions, is not a
+/// planar face, or every region has the parent's render style.
+fn face_region_meshes(
+    g: &ObjectGraph,
+    index: &PointerIndex<'_>,
+    fi: usize,
+) -> Result<Option<(FaceMesh, Vec<FaceMesh>)>> {
+    let f = g.objects.get(fi).context("face index")?;
+    ensure!(f.class_name == "Face", "not Face");
+    if index.resolve(fi, &f.fields["m_pFirstLoop"])?.is_none() {
+        return Ok(None);
+    }
+    let regions = f.fields["m_faceRegions"]
+        .as_array()
+        .context("face regions")?;
+    if regions.is_empty() {
+        return Ok(None);
+    }
+    let pi = index
+        .resolve(fi, &f.fields["m_pSurf"])?
+        .context("face surface")?;
+    let parent_surface = &g.objects[pi];
+    if parent_surface.class_name != "Plane" {
+        return Ok(None);
+    }
+    let parent_style = crate::native_metadata::identifier(&f.fields["m_renderStyleId"])
+        .context("render style id")?;
+    let basis = |si: usize| -> Result<[[f64; 3]; 3]> {
+        let s = &g.objects[si];
+        Ok([
+            point::<3>(&s.fields["m_origin"])?,
+            point::<3>(&s.fields["m_xVec"])?,
+            point::<3>(&s.fields["m_yVec"])?,
+        ])
+    };
+    let parent_basis = basis(pi)?;
+    let mut region_indices = Vec::with_capacity(regions.len());
+    let mut other_style = false;
+    for value in regions {
+        let ri = index.resolve(fi, value)?.context(FACE_REGIONS)?;
+        let region = &g.objects[ri];
+        ensure!(
+            region.class_name == "Face"
+                && region.fields["m_faceRegions"]
+                    .as_array()
+                    .is_some_and(|items| items.is_empty()),
+            FACE_REGIONS
+        );
+        let si = index
+            .resolve(ri, &region.fields["m_pSurf"])?
+            .context(FACE_REGIONS)?;
+        ensure!(g.objects[si].class_name == "Plane", FACE_REGIONS);
+        ensure!(
+            basis(si)?
+                .iter()
+                .flatten()
+                .zip(parent_basis.iter().flatten())
+                .all(|(a, b)| (a - b).abs() <= 1e-9),
+            FACE_REGIONS
+        );
+        let style = crate::native_metadata::identifier(&region.fields["m_renderStyleId"])
+            .context("render style id")?;
+        other_style |= style != parent_style;
+        region_indices.push((ri, si));
+    }
+    if !other_style {
+        return Ok(None);
+    }
+    ensure!(regions.len() <= 256, FACE_REGIONS);
+    let mut work = 0;
+    let mut station_pairs_left = PLANAR_STATION_PAIR_BUDGET;
+    let parent = plane_face_mesh(g, index, fi, pi, &mut work, &mut station_pairs_left)?
+        .context(FACE_REGIONS)?;
+    let mut meshes = Vec::with_capacity(region_indices.len());
+    for (ri, si) in region_indices {
+        let mesh = plane_face_mesh(g, index, ri, si, &mut work, &mut station_pairs_left)?
+            .context(FACE_REGIONS)?;
+        meshes.push(mesh);
+    }
+    let [origin, x, y] = parent_basis;
+    ensure!(
+        region_meshes_tile(&parent, &meshes, origin, x, y),
+        FACE_REGIONS
+    );
+    Ok(Some((parent, meshes)))
+}
+/// One face as a whole, and its regions where it's a planar face that they tile and one of
+/// them has another render style. Every other face is the single mesh of [`face_indexed`].
+fn face_with_regions(
+    g: &ObjectGraph,
+    index: &PointerIndex<'_>,
+    fi: usize,
+    hermite: HermiteFaces<'_>,
+) -> Result<Option<(FaceMesh, Vec<FaceMesh>)>> {
+    // Where the regions' meshes don't tile the face, or one isn't read, it's the face as a whole
+    // or its refusal: `face_indexed` tests the regions' outlines itself.
+    if let Ok(Some(split)) = face_region_meshes(g, index, fi) {
+        return Ok(Some(split));
+    }
+    Ok(face_indexed(g, index, fi, hermite)?.map(|whole| (whole, Vec::new())))
+}
 /// Returns no mesh for a face with no trimming boundary (an auxiliary surface).
 pub fn face(g: &ObjectGraph, fi: usize) -> Result<Option<FaceMesh>> {
     face_indexed(g, &PointerIndex::new(g), fi, HermiteFaces::Refused)
@@ -2827,6 +3027,20 @@ enum HermiteFaces<'a> {
     /// [`crate::native_parametric_mesh::HERMITE_TARGET_TRIANGLES_PER_FACE`] triangles
     /// and kept above it where the chord's ceiling or the trim's points ask more.
     Bounded,
+}
+/// The meshes of one face. A planar face whose regions carry render styles
+/// other than its own is split into those regions when they tile it, so each
+/// part keeps its material (RE-555). Every other face is the single mesh of
+/// [`face`], including an auxiliary face with no trimming boundary (`None`).
+pub fn face_parts(g: &ObjectGraph, fi: usize) -> Result<Option<Vec<FaceMesh>>> {
+    let face = face_with_regions(g, &PointerIndex::new(g), fi, HermiteFaces::Refused)?;
+    Ok(face.map(|(whole, regions)| {
+        if regions.is_empty() {
+            vec![whole]
+        } else {
+            regions
+        }
+    }))
 }
 fn face_indexed(
     g: &ObjectGraph,
@@ -2850,9 +3064,9 @@ fn face_parts_indexed(
 ) -> Result<Option<Vec<FaceMesh>>> {
     let f = g.objects.get(fi).context("face index")?;
     ensure!(f.class_name == "Face", "not Face");
-    let Some(li) = index.resolve(fi, &f.fields["m_pFirstLoop"])? else {
+    if index.resolve(fi, &f.fields["m_pFirstLoop"])?.is_none() {
         return Ok(None);
-    };
+    }
     let regions = f.fields["m_faceRegions"]
         .as_array()
         .context("face regions")?;
@@ -2906,22 +3120,10 @@ fn face_parts_indexed(
     } else {
         plane_regions_tile(g, index, fi, pi, regions, per_region, &mut work)?
     };
-    let x = point::<3>(&p.fields["m_xVec"])?;
-    let y = point::<3>(&p.fields["m_yVec"])?;
-    let orient = p.fields["m_orientFlag"]
-        .as_bool()
-        .context("plane orientation")?
-        ^ (f.fields["m_faceFlags_v9"].as_u64().context("face flags")? & 2 != 0);
-    let mut normal = [
-        x[1] * y[2] - x[2] * y[1],
-        x[2] * y[0] - x[0] * y[2],
-        x[0] * y[1] - x[1] * y[0],
-    ];
-    let norm = normal.iter().map(|v| v * v).sum::<f64>().sqrt();
-    ensure!(norm > 1e-12, "singular plane");
-    for v in &mut normal {
-        *v /= if orient { norm } else { -norm }
-    }
+    let li = index
+        .resolve(fi, &f.fields["m_pFirstLoop"])?
+        .context("face loop")?;
+    let (orient, normal) = plane_facing(f, p)?;
     if per_region && !own_regions.is_empty() {
         // Each region on its own plane (the face's basis within 1e-9), facing as the
         // face does; all of them share the face's budgets, the tiling's work included.
@@ -2933,7 +3135,7 @@ fn face_parts_indexed(
                 let first = index
                     .resolve(ri, &g.objects[ri].fields["m_pFirstLoop"])?
                     .context(FACE_REGIONS)?;
-                plane_face_mesh(
+                plane_outline_mesh(
                     g,
                     index,
                     ri,
@@ -2942,6 +3144,7 @@ fn face_parts_indexed(
                     normal,
                     &mut region_work,
                     &mut region_points,
+                    &mut { PLANAR_STATION_PAIR_BUDGET },
                 )
             })
             .collect::<Result<Vec<_>>>();
@@ -2954,8 +3157,7 @@ fn face_parts_indexed(
         // budgets fresh.
         work = 0;
     }
-    let mut points = 0;
-    Ok(Some(vec![plane_face_mesh(
+    Ok(Some(vec![plane_outline_mesh(
         g,
         index,
         fi,
@@ -2963,7 +3165,8 @@ fn face_parts_indexed(
         orient,
         normal,
         &mut work,
-        &mut points,
+        &mut 0,
+        &mut { PLANAR_STATION_PAIR_BUDGET },
     )?]))
 }
 
@@ -2986,12 +3189,73 @@ fn without_empty_hole(
     }
 }
 
+/// Whether the plane `p` winds the face `f` as its basis does, and the normal the face shows.
+fn plane_facing(
+    f: &crate::native_parameters::GraphObject,
+    p: &crate::native_parameters::GraphObject,
+) -> Result<(bool, [f64; 3])> {
+    let x = point::<3>(&p.fields["m_xVec"])?;
+    let y = point::<3>(&p.fields["m_yVec"])?;
+    let orient = p.fields["m_orientFlag"]
+        .as_bool()
+        .context("plane orientation")?
+        ^ (f.fields["m_faceFlags_v9"].as_u64().context("face flags")? & 2 != 0);
+    let mut normal = [
+        x[1] * y[2] - x[2] * y[1],
+        x[2] * y[0] - x[0] * y[2],
+        x[0] * y[1] - x[1] * y[0],
+    ];
+    let norm = normal.iter().map(|v| v * v).sum::<f64>().sqrt();
+    ensure!(norm > 1e-12, "singular plane");
+    for v in &mut normal {
+        *v /= if orient { norm } else { -norm }
+    }
+    Ok((orient, normal))
+}
+
+/// One planar face's own mesh: its loops, surface orientation and render style.
+/// A caller that reads face regions decides whether this face or its regions
+/// are the surface it draws.
+fn plane_face_mesh(
+    g: &ObjectGraph,
+    index: &PointerIndex<'_>,
+    fi: usize,
+    pi: usize,
+    work: &mut u64,
+    station_pairs_left: &mut u64,
+) -> Result<Option<FaceMesh>> {
+    let f = g.objects.get(fi).context("face index")?;
+    ensure!(f.class_name == "Face", "not Face");
+    let p = g.objects.get(pi).context("face surface")?;
+    ensure!(
+        p.class_name == "Plane",
+        "unsupported surface {}",
+        p.class_name
+    );
+    let Some(li) = index.resolve(fi, &f.fields["m_pFirstLoop"])? else {
+        return Ok(None);
+    };
+    let (orient, normal) = plane_facing(f, p)?;
+    plane_outline_mesh(
+        g,
+        index,
+        fi,
+        li,
+        orient,
+        normal,
+        work,
+        &mut 0,
+        station_pairs_left,
+    )
+    .map(Some)
+}
+
 /// The mesh of the plane face `fi` from its first loop `li`, on its own plane's
 /// basis, wound as `orient` says and facing `normal`, with its own tag and render
 /// style. Its points are added to `points` and its work to `work`, those of the
 /// face it is drawn for.
 #[allow(clippy::too_many_arguments)]
-fn plane_face_mesh(
+fn plane_outline_mesh(
     g: &ObjectGraph,
     index: &PointerIndex<'_>,
     fi: usize,
@@ -3000,6 +3264,7 @@ fn plane_face_mesh(
     normal: [f64; 3],
     work: &mut u64,
     points: &mut usize,
+    station_pairs_left: &mut u64,
 ) -> Result<FaceMesh> {
     let f = &g.objects[fi];
     let pi = index
@@ -3035,23 +3300,23 @@ fn plane_face_mesh(
             None => break,
         }
     }
-    let mut station_pairs_left = PLANAR_STATION_PAIR_BUDGET;
     let (vertices, triangles) =
-        match plane_mesh(&loops, orient, origin, x, y, work, &mut station_pairs_left) {
+        match plane_mesh(&loops, orient, origin, x, y, work, station_pairs_left) {
             Err(error) if error.to_string().starts_with(AREA_MISMATCH) => {
                 // The outline of two lobes that touch at a vertex is one ring that visits
                 // it twice, which earcut covers a sliver beside (#1732): split, once.
                 match split_pinched_rings(&loops, work, PLANAR_WORK_BUDGET)? {
                     Some(split) => {
-                        plane_mesh(&split, orient, origin, x, y, work, &mut station_pairs_left)
-                            .map_err(|second| {
+                        plane_mesh(&split, orient, origin, x, y, work, station_pairs_left).map_err(
+                            |second| {
                                 // A face the second try runs out of budget on says so.
                                 if second.to_string().starts_with(PLANAR_BUDGET_EXCEEDED) {
                                     second
                                 } else {
                                     error
                                 }
-                            })?
+                            },
+                        )?
                     }
                     None => return Err(error),
                 }
@@ -4549,6 +4814,22 @@ pub struct Primitive {
     /// holds any (RE-318).
     #[serde(default, skip_serializing_if = "is_false")]
     pub filtered: bool,
+    /// The regions the face is split into, where one of them has a render style of its own
+    /// ([`face_parts`]): together they cover it, and [`parts`] gives them in its place. The
+    /// primitive itself is the whole face, which shares its corners with the faces beside it
+    /// where a region's may lie along their edges.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regions: Vec<Primitive>,
+}
+/// The parts that `primitives` are coloured by: the regions of a face that is split into some,
+/// in its place, and every other face itself.
+pub fn parts(primitives: &[Primitive]) -> impl Iterator<Item = &Primitive> {
+    primitives
+        .iter()
+        .flat_map(|primitive| match primitive.regions.as_slice() {
+            [] => std::slice::from_ref(primitive),
+            regions => regions,
+        })
 }
 fn is_false(value: &bool) -> bool {
     !*value
@@ -4559,6 +4840,10 @@ pub struct GraphicsMeshes {
     /// Body admission still requires the owning element's measured category.
     #[serde(default, skip_serializing_if = "is_false")]
     pub has_collapsed_ruled_profile: bool,
+    /// A face read is drawn by a `GNurbSpline` (RE-311). A body with one is drawn
+    /// only where its mesh closes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_spline_profile: bool,
     pub primitives: Vec<Primitive>,
     pub diagnostics: Vec<String>,
     pub unbounded_faces: usize,
@@ -4586,6 +4871,10 @@ pub struct GraphicsMeshes {
     pub excluded_rendered_assets: usize,
     #[serde(default)]
     pub profile_observations: Vec<String>,
+    /// What placed the primitives, in their order: the first instance on the way to a carrier,
+    /// and how many primitives there are up to that carrier's last (RE-642).
+    #[serde(skip)]
+    pub placed: Vec<(Option<Placed>, usize)>,
 }
 /// Whether a face with no first loop is the element's body before it was cut:
 /// its `m_GInfo.m_flags` lack 0x80000, which every finished face carries. On
@@ -4626,14 +4915,11 @@ pub fn graphics_with_resolver_at_detail<'a>(
     graphics_impl(g, resolver, detail_level, false, false, false, false)
 }
 /// [`graphics_with_resolver_at_detail`] for the graphics of a file of Revit
-/// 2015 to 2022, the releases no export reads saved graphics of: a
-/// `FacetedTopology9` under normal binding 2 is read there where its stored
-/// normals follow the winding ([`normals_follow_winding`], RE-342), a set
-/// `m_bHasScale` on an `InstanceInfo` of the older schema with a rotation
-/// matrix is walked through, and so is an `InstanceInfo` with no `m_GRepId`
-/// (exactly `m_Trf`, `m_symbolId` and `m_cda`), which is the default
-/// representation there (`native_graphics_traversal`). Every other reader of
-/// this module refuses all three, and so does this one on any other release's
+/// 2015 to 2022: a set `m_bHasScale` on an `InstanceInfo` of the older schema
+/// with a rotation matrix is walked through, and so is an `InstanceInfo` with
+/// no `m_GRepId` (exactly `m_Trf`, `m_symbolId` and `m_cda`), which is the
+/// default representation there (`native_graphics_traversal`, RE-342). Every
+/// other reader of this module refuses both, and so does this one on any other release's
 /// graphics, which the caller decides by the file's release. A research
 /// route: `include_hidden` and `include_filtered` are as in
 /// [`graphics_including_hidden`] and [`graphics_including_filtered`].
@@ -4717,7 +5003,6 @@ pub(crate) fn graphics_impl<'a>(
     // for each unbounded face cost faces × objects (#1833).
     let mut empty_trims = BTreeMap::new();
     let recover_hermite = hermite_recovery_enabled();
-    #[cfg(feature = "unstable-research")]
     let recover_planar_corner = recovery::planar_corner_enabled();
     // Evidence from one resolved owner cannot qualify another owner's Hermite faces.
     let mut hermite_perimeters = BTreeMap::<Option<u64>, bool>::new();
@@ -4760,11 +5045,10 @@ pub(crate) fn graphics_impl<'a>(
                         triangles: m.triangles,
                         hidden: selected.hidden,
                         filtered: selected.filtered,
+                        regions: Vec::new(),
                     }
                 };
-                #[cfg(feature = "unstable-research")]
                 let prior_unbounded = out.unbounded_faces;
-                #[cfg(feature = "unstable-research")]
                 let prior_empty_trim = out.empty_trim_faces;
                 for ptr in obj.fields["m_pFaces"]
                     .as_array()
@@ -4780,19 +5064,25 @@ pub(crate) fn graphics_impl<'a>(
                     } else {
                         HermiteFaces::Refused
                     };
-                    // On the viewer's route a plane whose regions have their own
-                    // styles is drawn a region a primitive, each with its style,
-                    // for the materials by part.
-                    let mut parts = face_parts_indexed(g, index, fi, hermite, viewer);
-                    if viewer && !recover_hermite {
-                        parts = crate::native_parametric_mesh::or_at_export_density(parts, || {
-                            face_parts_indexed(g, index, fi, HermiteFaces::Bounded, viewer)
-                        });
-                        parts = crate::native_parametric_mesh::or_loosely(parts, || {
-                            face_parts_indexed(g, index, fi, HermiteFaces::Bounded, viewer)
-                        });
-                    }
-                    #[cfg(feature = "unstable-research")]
+                    // Drawn as the whole face, with its regions beside it where they have
+                    // styles of their own. On the viewer's route a region a primitive
+                    // instead, holes included.
+                    let parts = if viewer {
+                        let mut parts = face_parts_indexed(g, index, fi, hermite, true);
+                        if !recover_hermite {
+                            parts =
+                                crate::native_parametric_mesh::or_at_export_density(parts, || {
+                                    face_parts_indexed(g, index, fi, HermiteFaces::Bounded, true)
+                                });
+                            parts = crate::native_parametric_mesh::or_loosely(parts, || {
+                                face_parts_indexed(g, index, fi, HermiteFaces::Bounded, true)
+                            });
+                        }
+                        parts.map(|parts| parts.map(|parts| (parts, Vec::new())))
+                    } else {
+                        face_with_regions(g, index, fi, hermite)
+                            .map(|face| face.map(|(whole, regions)| (vec![whole], regions)))
+                    };
                     if recover_planar_corner
                         && parts
                             .as_ref()
@@ -4823,7 +5113,7 @@ pub(crate) fn graphics_impl<'a>(
                         parts => parts?,
                     };
                     match parts {
-                        Some(mut parts) => {
+                        Some((mut parts, regions)) => {
                             let face = &g.objects[fi];
                             if let Some(si) = index.resolve(fi, &face.fields["m_pSurf"])? {
                                 let surface = &g.objects[si];
@@ -4844,8 +5134,13 @@ pub(crate) fn graphics_impl<'a>(
                                 {
                                     out.has_collapsed_ruled_profile = true;
                                 }
+                                out.has_spline_profile |= has_spline_profile(g, index, si);
                             }
-                            decoded.extend(parts.into_iter().map(primitive));
+                            let mut parts: Vec<_> = parts.into_iter().map(primitive).collect();
+                            if let [whole] = parts.as_mut_slice() {
+                                whole.regions = regions.into_iter().map(primitive).collect();
+                            }
+                            decoded.extend(parts);
                         }
                         None => {
                             let empty_trim = empty_trims
@@ -4868,36 +5163,14 @@ pub(crate) fn graphics_impl<'a>(
                     .resolve(oi, &obj.fields["m_pFacetedTopology"])?
                     .context("faceted topology")?;
                 let topology = &g.objects[ti];
-                // FacetedTopology9 derives from FacetedTopology1, which declares
-                // what FacetedTopology0 does (both derive from
-                // FloatFacetedTopology and hold `m_facetsArr`), and adds one
-                // more array, `m_edgeVisFlagsArr`, which is not read (RE-342).
-                // The same fields serve: points, normals and facets. It is read
-                // only in the graphics of a file of Revit 2015 to 2022
-                // (`pre2023`, `graphics_pre2023`: no export reads those), under
-                // normal binding 2 only, and only where every stored normal
-                // follows the winding.
-                // FacetedTopology8 derives from FacetedTopology0 itself and adds
-                // the same `m_edgeVisFlagsArr`, not read either (RE-342): its
-                // stored normals under binding 2 are within 0.1 degree of the
-                // winding on 183,078 of 183,078 facets measured. It is read on
-                // every release, but only for a typed render-library asset's
-                // display mesh (`selected.rendered_asset_mesh`, the
-                // rendered-asset route) and on the viewer's route, so no
-                // default export changes; under binding 2 only and only where every stored normal, one per
-                // facet, follows the winding. Every other class, binding and
-                // release stays refused.
+                // The schema has some fifty numbered classes of topology. All that were met hold
+                // the points, the facets and the normals under the same names, and what some add
+                // (which edges to draw, texture coordinates) isn't read (RE-342, RE-629). A mesh
+                // that binds one normal to each facet (2) is read whatever its class, but only
+                // where every one of them follows the winding: a mesh misread can't pass that.
+                // The viewer draws a mesh whose normals are off by rounding on its smallest
+                // facets, with its winding's own.
                 let topology_class = topology.class_name.as_str();
-                ensure!(
-                    topology_class == "FacetedTopology0"
-                        || (pre2023 && topology_class == "FacetedTopology9")
-                        || ((selected.rendered_asset_mesh
-                            || crate::native_parametric_mesh::on_viewer_route())
-                            && topology_class == "FacetedTopology8")
-                        || (crate::native_parametric_mesh::on_viewer_route()
-                            && topology_class == "FacetedTopology45"),
-                    "unsupported faceted topology"
-                );
                 let f = &topology.fields;
                 let vertices = f["m_pointsArr"]
                     .as_array()
@@ -4911,13 +5184,15 @@ pub(crate) fn graphics_impl<'a>(
                     .iter()
                     .map(point::<3>)
                     .collect::<Result<Vec<_>>>()?;
+                let binding = f["m_normalsFlag"].as_u64();
+                let one_a_facet = binding == Some(2);
                 ensure!(
-                    matches!(
-                        (topology_class, f["m_normalsFlag"].as_u64()),
-                        ("FacetedTopology0" | "FacetedTopology45", Some(0))
-                            | ("FacetedTopology9" | "FacetedTopology8", Some(2))
-                    ),
-                    "unsupported normal binding"
+                    one_a_facet
+                        || (binding == Some(0)
+                            && (topology_class == "FacetedTopology0"
+                                || (viewer && topology_class == "FacetedTopology45"))),
+                    "unsupported normal binding {} of {topology_class}",
+                    binding.map_or_else(|| "unread".to_string(), |flag| flag.to_string())
                 );
                 let mut triangles = f["m_facetsArr"]
                     .as_array()
@@ -4939,20 +5214,17 @@ pub(crate) fn graphics_impl<'a>(
                 // A generic model's mesh of class `FacetedTopology45` does the same.
                 // Smoothed over a steep cut they can point to a facet's back: the
                 // facets are then drawn with their own winding's normals.
-                let per_vertex = crate::native_parametric_mesh::on_viewer_route()
-                    && matches!(topology_class, "FacetedTopology0" | "FacetedTopology45")
+                let per_vertex = viewer
+                    && !one_a_facet
                     && normals.len() != triangles.len()
                     && normals.len() == vertices.len();
                 let vertex_normals =
                     per_vertex && vertex_normals_follow_winding(&vertices, &triangles, &normals);
-                if matches!(topology_class, "FacetedTopology9" | "FacetedTopology8") {
+                if one_a_facet {
                     if !normals_follow_winding(&vertices, &triangles, &normals) {
-                        // Off by rounding on its smallest facets: the viewer draws the
-                        // mesh with its winding's own normals.
                         ensure!(
-                            crate::native_parametric_mesh::on_viewer_route()
-                                && normals_face_the_front(&vertices, &triangles, &normals),
-                            "stored normals do not follow the winding"
+                            viewer && normals_face_the_front(&vertices, &triangles, &normals),
+                            "stored normals of {topology_class} do not follow the winding"
                         );
                         triangles.retain(|t| facet_normal(&vertices, t).is_some());
                         normals.clear();
@@ -4985,6 +5257,7 @@ pub(crate) fn graphics_impl<'a>(
                         triangles,
                         hidden: selected.hidden,
                         filtered: selected.filtered,
+                        regions: Vec::new(),
                     });
                     return transform(&mut decoded[0], selected.world_transform);
                 }
@@ -5043,6 +5316,7 @@ pub(crate) fn graphics_impl<'a>(
                     triangles,
                     hidden: selected.hidden,
                     filtered: selected.filtered,
+                    regions: Vec::new(),
                 })
             }
             for mesh in &mut decoded {
@@ -5058,6 +5332,7 @@ pub(crate) fn graphics_impl<'a>(
                         .or_default() |= repaired;
                 }
                 out.primitives.extend(decoded);
+                out.placed.push((selected.placed, out.primitives.len()));
             }
             Err(e) => out.diagnostics.push(format!("object {oi}: {e:#}")),
         }
@@ -5118,7 +5393,9 @@ fn transform(p: &mut Primitive, m: [[f64; 4]; 4]) -> Result<()> {
             t.swap(1, 2)
         }
     }
-    Ok(())
+    p.regions
+        .iter_mut()
+        .try_for_each(|region| transform(region, m))
 }
 
 #[cfg(test)]

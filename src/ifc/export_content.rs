@@ -244,6 +244,10 @@ pub(crate) fn is_distribution_element(ifc_type: &str) -> bool {
                 | "IFCLIGHTFIXTURE"
                 | "IFCELECTRICAPPLIANCE"
                 | "IFCALARM"
+                | "IFCMEDICALDEVICE"
+                | "IFCAUDIOVISUALAPPLIANCE"
+                | "IFCSWITCHINGDEVICE"
+                | "IFCCONTROLLER"
                 | "IFCVALVE"
                 | "IFCCABLECARRIERSEGMENT"
                 | "IFCCABLECARRIERFITTING"
@@ -818,6 +822,7 @@ pub fn append_typed_production_elements(
     // #1410: each wall's location curve and the walls its record joins at each
     // end, in its order, for the ends drawn to the walls they meet.
     let mut pending_ends: Vec<wall_tops::PendingEnds> = Vec::new();
+    let mut wall_lines: Vec<entities::WallLine> = Vec::new();
     // #1473: each profile-edited wall's entity index and the two ends of its
     // profile, for the cut-out carried on to the wall's end.
     let mut pending_profiles: Vec<wall_profile::Pending> = Vec::new();
@@ -984,27 +989,28 @@ pub fn append_typed_production_elements(
                         name == crate::partition_schema_mvp::BRACE_TYPE_FIELD
                             && matches!(value, InstanceField::Bool(true))
                     });
-                    // RE-507: a joist on a release a Revit 2024 export cannot exist for.
+                    if decoded.fields.iter().any(|(name, value)| {
+                        name == crate::partition_schema_mvp::NOT_STRUCTURAL_FIELD
+                            && matches!(value, InstanceField::Bool(true))
+                    }) {
+                        return &category_map::FRAMING_PROXY;
+                    }
+                    // RE-507: a release a Revit 2024 export cannot exist for.
                     let usage_class_release = decoded.fields.iter().any(|(name, value)| {
                         name == crate::partition_schema_mvp::USAGE_CLASS_RELEASE_FIELD
                             && matches!(value, InstanceField::Bool(true))
                     });
                     if brace && std::ptr::eq(mapping, &category_map::HORIZONTAL_BRACING_MEMBER) {
-                        &category_map::HORIZONTAL_BRACING_BRACE
-                    } else if usage_class_release
-                        && structural_usage == Some(category_map::JOIST_USAGE)
+                        return &category_map::HORIZONTAL_BRACING_BRACE;
+                    }
+                    let by_usage = usage_class_release
                         && decoded.class == "StructuralFraming"
-                        && mapping.ifc_type == "IFCBEAM"
-                    {
-                        &category_map::JOIST_BEAM
-                    } else if usage_class_release
-                        && structural_usage == Some(category_map::PURLIN_USAGE)
-                        && decoded.class == "StructuralFraming"
-                        && mapping.ifc_type == "IFCBEAM"
-                    {
-                        &category_map::PURLIN_MEMBER
-                    } else {
-                        mapping
+                        && mapping.ifc_type == "IFCBEAM";
+                    match structural_usage.filter(|_| by_usage) {
+                        Some(category_map::JOIST_USAGE) => &category_map::JOIST_BEAM,
+                        Some(category_map::PURLIN_USAGE) => &category_map::PURLIN_MEMBER,
+                        Some(category_map::CHORD_USAGE) => &category_map::CHORD_MEMBER,
+                        _ => mapping,
                     }
                 },
             );
@@ -1221,9 +1227,12 @@ pub fn append_typed_production_elements(
         })
         .flatten();
         // RE-524: a sub-division of a toposolid has no type, and Revit's export
-        // refers to it by what it is.
-        let sub_division = (decoded.class == "Toposolid" && own_name.is_some())
-            .then(|| crate::partition_schema_mvp::SUB_DIVISION_NAME.to_string());
+        // refers to it by what it is, which its name says before its id.
+        let sub_division = own_name
+            .as_deref()
+            .filter(|_| decoded.class == "Toposolid")
+            .and_then(|name| name.rsplit_once(':'))
+            .map(|(what, _)| what.to_string());
         let reference_type = family_and_type(&decoded)
             .filter(|_| {
                 (own_name.is_none() || equipment || decoded.class == "Rebar") && !opening_only
@@ -1268,6 +1277,11 @@ pub fn append_typed_production_elements(
             // (#204 columns, #211 walls / doors / windows). Checked
             // before the class arms so a schema-field decoder is never
             // asked to read element-record fields.
+            // RE-571: a roof of sloped glazing is its panels and mullions.
+            let glazed_roof = decoded.fields.iter().any(|(name, value)| {
+                name == crate::partition_schema_mvp::GLAZED_ROOF_FIELD
+                    && matches!(value, InstanceField::Bool(true))
+            });
             let element_record_geometry = if is_partition_element_record(&decoded) {
                 element_record_geometry_from_decoded(&decoded)
             } else {
@@ -1293,8 +1307,13 @@ pub fn append_typed_production_elements(
                 void_bodies = void_openings;
                 // #323 / RE-46: a stair or curtain wall is carried by its
                 // parts, as in Revit's export; its own record box would
-                // double their volume. It is held until the parts are known.
-                if crate::partition_schema_mvp::AGGREGATE_WHOLE_CLASSES
+                // double their volume. It is held until the parts are known,
+                // which a roof of sloped glazing's are.
+                if glazed_roof {
+                    solid_shape = None;
+                    piece_bodies.clear();
+                    void_bodies.clear();
+                } else if crate::partition_schema_mvp::AGGREGATE_WHOLE_CLASSES
                     .contains(&decoded.class.as_str())
                 {
                     held_body = Some(body);
@@ -1329,7 +1348,10 @@ pub fn append_typed_production_elements(
                             property_set = Some(geom);
                         }
                     }
-                    "BeamSystem" | "Truss" => {
+                    "Roof" if glazed_roof => {
+                        property_set = Some(assembly_property_set(&decoded));
+                    }
+                    "BeamSystem" | "Truss" | "AssemblyInstance" => {
                         property_set = Some(assembly_property_set(&decoded));
                     }
                     // #763: an Area's record holds no box, but it is named as a
@@ -1623,7 +1645,13 @@ pub fn append_typed_production_elements(
                 property_set.as_ref(),
                 &decoded,
             );
-            add_tube_beam_quantities(&mut reference_sets, framing, solid_shape.as_ref());
+            let depth_of_type = property_set.as_ref().is_some_and(|set| {
+                let is_it = |property: &Property| property.name == SECTION_DEPTH_SOURCE_PROPERTY;
+                set.properties.iter().any(is_it)
+            });
+            if !depth_of_type {
+                add_tube_beam_quantities(&mut reference_sets, framing, solid_shape.as_ref());
+            }
             add_beam_span(&mut reference_sets, framing);
             add_beam_slope(&mut reference_sets, framing, &decoded);
             add_beam_roll(&mut reference_sets, framing, &decoded);
@@ -1641,6 +1669,7 @@ pub fn append_typed_production_elements(
             extrusion.as_ref(),
             (solid_shape.is_none() || shaped_floor) && piece_bodies.is_empty(),
             shaped_floor,
+            outline_is_read(property_set.as_ref()),
         );
         add_ceiling_quantities(
             &mut reference_sets,
@@ -1800,6 +1829,7 @@ pub fn append_typed_production_elements(
                     lists: joins.lists,
                 });
             }
+            wall_lines.extend(super::wall_axes::line(entity_index, &decoded.fields));
         }
         if policy.include_geometry && decoded.class == "Wall" {
             if let Some((low, high)) =
@@ -2200,6 +2230,11 @@ pub fn append_typed_production_elements(
     // one extrusion.
     wall_corner_bands::stack_corner_bands(entities, &pending_bands);
 
+    // RE-606: the lines from which the writer gives each wall its `Axis`.
+    if !wall_lines.is_empty() {
+        entities.push(entities::IfcEntity::WallAxes { lines: wall_lines });
+    }
+
     // RE-291: the base quantities of the columns a clean pair joins, where
     // nothing they are paired with cuts them.
     column_quantities::add_joined_column_quantities(entities, &pending_columns, &slab_shapes);
@@ -2255,6 +2290,7 @@ pub fn append_typed_production_elements(
     // RE-214: the underside of a monolithic landing follows the soffits of the
     // flights that meet it.
     landing_soffit::rebuild_stair_landings(entities, &parts_by_whole);
+    landing_soffit::add_landing_volumes(entities);
     for (whole, parts) in parts_by_whole {
         entities.push(entities::IfcEntity::Aggregate { whole, parts });
     }
@@ -2598,7 +2634,7 @@ fn level_parameter_property_set(decoded: &DecodedElement, ifc_type: &str) -> Opt
     // element. So none is written. RE-352: nor is a Furniture Systems
     // element's: the name of its Level parameter is not measured. RE-526: nor a
     // pipe or duct accessory's, plumbing equipment's, a communication device's or
-    // a flexible duct's.
+    // a flexible duct's. Nor any of RE-641's categories.
     if matches!(
         ifc_type,
         "IFCCABLECARRIERSEGMENT" | "IFCCABLECARRIERFITTING"
@@ -2611,6 +2647,28 @@ fn level_parameter_property_set(decoded: &DecodedElement, ifc_type: &str) -> Opt
             | "DuctAccessory"
             | "PlumbingEquipment"
             | "CommunicationDevice"
+            | "MedicalEquipment"
+            | "FireProtection"
+            | "AudioVisualDevice"
+            | "Signage"
+            | "TemporaryStructure"
+            | "Road"
+            | "StructuralStiffener"
+            | "SecurityDevice"
+            | "NurseCallDevice"
+            | "TelephoneDevice"
+            | "MechanicalControlDevice"
+            | "BridgeAbutment"
+            | "BridgePier"
+            | "BridgeCable"
+            | "BridgeDeck"
+            | "BridgeBearing"
+            | "BridgeFraming"
+            | "VibrationManagement"
+            | "ExpansionJoint"
+            | "StructuralTendon"
+            | "FabricationDuctworkStiffener"
+            | "MEPAncillaryFraming"
     ) {
         return None;
     }
@@ -2668,8 +2726,10 @@ fn level_parameter_property_set(decoded: &DecodedElement, ifc_type: &str) -> Opt
             _ => {}
         }
     }
-    if ifc_type == "IFCDUCTSEGMENT" {
-        properties.extend(duct_elevation_properties(&decoded.fields));
+    match ifc_type {
+        "IFCDUCTSEGMENT" => properties.extend(duct_elevation_properties(&decoded.fields)),
+        "IFCPIPESEGMENT" => properties.extend(pipe_elevation_properties(&decoded.fields)),
+        _ => {}
     }
     Some(PropertySet {
         name: "Constraints".into(),
@@ -2738,6 +2798,93 @@ fn duct_elevation_properties(fields: &[(String, InstanceField)]) -> Vec<Property
         properties.push(Property {
             name: "Slope".into(),
             value: PropertyValue::Ratio((end[2] - start[2]).abs() / run),
+        });
+    }
+    properties
+}
+
+/// Under this rise, feet, Revit's export gives a pipe's `Slope` as 0, and under
+/// this run it leaves it out (RE-610): on Snowdon Towers Plumbing (2025) rises
+/// to 3.3e-6 ft are 0 and from 7.1e-4 ft are not, and runs to 3.6e-5 ft have
+/// no slope and from 1.0e-4 ft have one. One tolerance between the two, not
+/// Revit's own, which no export shows.
+const PIPE_SLOPE_TOLERANCE_FEET: f64 = 6e-5;
+
+/// A pipe's elevations and slope among Revit's `Constraints` (RE-610), from
+/// its own record's Start and End Middle Elevation above its reference level,
+/// its outer and inner diameters and its line, where its justification is
+/// centred: on Snowdon Towers Plumbing (2025) these are Revit's own on 3,051 of
+/// 3,051 pipes. They are a duct's (RE-371) with a pipe's names: a lower or
+/// upper end's Bottom and Top are its centreline less and plus half the outer
+/// diameter times the cosine of the slope, and its Invert and Obvert the same
+/// with the inner diameter. `Middle Elevation` is the end's where the record's
+/// `m_iEndReference` names it (2 of those pipes) and else the start's. `Slope` is
+/// the rise over the run, 0 or left out under [`PIPE_SLOPE_TOLERANCE_FEET`], an
+/// `IfcRatioMeasure` as a duct's.
+fn pipe_elevation_properties(fields: &[(String, InstanceField)]) -> Vec<Property> {
+    let Some(pipe) = crate::partition_schema_mvp::pipe_elevations_from_fields(fields) else {
+        return Vec::new();
+    };
+    let [start_offset, end_offset] = pipe.offsets;
+    let (run, rise) = (pipe.run_feet, pipe.rise_feet);
+    let length = run.hypot(rise);
+    if !(length.is_finite() && length > 0.0) {
+        return Vec::new();
+    }
+    let across = run / length;
+    let (lower, upper) = if rise >= 0.0 {
+        (start_offset, end_offset)
+    } else {
+        (end_offset, start_offset)
+    };
+    let length_property = |name: String, feet: f64| Property {
+        name,
+        value: PropertyValue::LengthFeet(feet),
+    };
+    let mut properties = vec![
+        length_property("Start Middle Elevation".into(), start_offset),
+        length_property("End Middle Elevation".into(), end_offset),
+        length_property(
+            "Middle Elevation".into(),
+            if pipe.middle_at_end {
+                end_offset
+            } else {
+                start_offset
+            },
+        ),
+    ];
+    for (word, centre) in [("Lower", lower), ("Upper", upper)] {
+        for (part, feet) in [
+            ("Centerline", centre),
+            ("Bottom", centre - pipe.outer_diameter_feet / 2.0 * across),
+            ("Top", centre + pipe.outer_diameter_feet / 2.0 * across),
+            ("Invert", centre - pipe.inner_diameter_feet / 2.0 * across),
+            ("Obvert", centre + pipe.inner_diameter_feet / 2.0 * across),
+        ] {
+            properties.push(length_property(
+                format!("{word} End {part} Elevation"),
+                feet,
+            ));
+        }
+    }
+    properties.extend([
+        Property {
+            name: "Horizontal Justification".into(),
+            value: PropertyValue::Identifier("Center".into()),
+        },
+        Property {
+            name: "Vertical Justification".into(),
+            value: PropertyValue::Identifier("Middle".into()),
+        },
+    ]);
+    if run >= PIPE_SLOPE_TOLERANCE_FEET {
+        properties.push(Property {
+            name: "Slope".into(),
+            value: PropertyValue::Ratio(if rise.abs() >= PIPE_SLOPE_TOLERANCE_FEET {
+                rise.abs() / run
+            } else {
+                0.0
+            }),
         });
     }
     properties
@@ -2839,11 +2986,7 @@ pub(super) fn reference_set_kinds(
     super::standard_property_sets::StandardPropertyKind,
 )> {
     use super::standard_property_sets::STANDARD_PROPERTY_SETS;
-    // RE-352: Revit's IFC4 export of Autodesk's 2018 `rac_basic` writes no
-    // property set on its 3 system furniture elements, so no set holds a
-    // `Reference` for the class (the standing rule: a set is written only
-    // where a Revit export confirms it).
-    if ifc_type == "IFCSPACE" || ifc_type == "IFCSYSTEMFURNITUREELEMENT" {
+    if ifc_type == "IFCSPACE" {
         return Vec::new();
     }
     STANDARD_PROPERTY_SETS
@@ -2882,11 +3025,20 @@ pub(super) fn reference_set_kinds(
 /// `Pset_ElementComponentCommon` and `Pset_ReinforcingBarCommon` join for reinforcing bars
 /// (RE-543): Revit's IFC4 exports write the bar type's name there on each of the 3,680 of
 /// `rst_basic` (local).
+/// The sets of alarms, audiovisual appliances, cable carrier fittings, controllers, medical
+/// devices, switching devices, transport elements and valves join on a project with a family
+/// of each category, exported by Revit 2024, 2025 and 2027. Revit's exports of other projects
+/// write two of them too: a cable carrier fitting's on all 364 of three, and a transport
+/// element's on Snowdon Towers' 2 lifts (RE-641).
 const CONFIRMED_REFERENCE_SETS: &[&str] = &[
     "Pset_AirTerminalTypeCommon",
+    "Pset_AlarmTypeCommon",
+    "Pset_AudioVisualApplianceTypeCommon",
     "Pset_BeamCommon",
     "Pset_BuildingElementProxyCommon",
+    "Pset_CableCarrierFittingTypeCommon",
     "Pset_ColumnCommon",
+    "Pset_ControllerTypeCommon",
     "Pset_CoveringCommon",
     "Pset_CurtainWallCommon",
     "Pset_DoorCommon",
@@ -2899,6 +3051,7 @@ const CONFIRMED_REFERENCE_SETS: &[&str] = &[
     "Pset_FootingCommon",
     "Pset_FurnitureTypeCommon",
     "Pset_LightFixtureTypeCommon",
+    "Pset_MedicalDeviceTypeCommon",
     "Pset_MemberCommon",
     "Pset_OpeningElementCommon",
     "Pset_PipeFittingTypeCommon",
@@ -2919,6 +3072,9 @@ const CONFIRMED_REFERENCE_SETS: &[&str] = &[
     "Pset_SpaceCommon",
     "Pset_StairCommon",
     "Pset_StairFlightCommon",
+    "Pset_SwitchingDeviceTypeCommon",
+    "Pset_TransportElementCommon",
+    "Pset_ValveTypeCommon",
     "Pset_WallCommon",
     "Pset_WasteTerminalTypeCommon",
     "Pset_WindowCommon",
@@ -3440,6 +3596,10 @@ fn level_slab(
         .any(|property| {
             property.name == "BodySource"
                 && matches!(&property.value, PropertyValue::Text(text) if text == LANDING_SLAB_BODY_SOURCE)
+        })
+        || decoded.fields.iter().any(|(name, value)| {
+            name == crate::partition_schema_mvp::LEVEL_LANDING_FIELD
+                && matches!(value, InstanceField::Bool(true))
         });
     let layered = !has_solid_shape
         && extrusion.is_some_and(|body| {
@@ -3464,6 +3624,16 @@ fn shaped_floor_body(ifc_type: &str, property_set: Option<&PropertySet>) -> bool
                     if source == FLOOR_SHAPE_BODY_SOURCE)
             })
         })
+}
+
+/// Whether an element's plan is one that was read, not its record's box.
+fn outline_is_read(property_set: Option<&PropertySet>) -> bool {
+    property_set.is_some_and(|set| {
+        set.properties.iter().any(|property| {
+            property.name == "ProfileResolved"
+                && matches!(property.value, PropertyValue::Boolean(true))
+        })
+    })
 }
 
 /// Add `PitchAngle` `angle` to the `Pset_SlabCommon` among `sets`, a new set
@@ -3640,8 +3810,8 @@ fn add_railing_height(sets: &mut Vec<PropertySet>, ifc_type: &str, decoded: &Dec
 
 /// Add a door's `Qto_DoorBaseQuantities` or a window's
 /// `Qto_WindowBaseQuantities` to `sets`: the Width and Height of the symbol
-/// that draws it, and their product as its Area (on 2024 to 2026 files, see
-/// `DOOR_WINDOW_AREA_REVIT_VERSIONS`). revit-ifc's
+/// that draws it, and their product as its Area (on the releases with Revit
+/// export evidence, see `DOOR_WINDOW_AREA_REVIT_VERSIONS`). revit-ifc's
 /// `WidthCalculator`, `HeightCalculator` and `AreaCalculator` (CLEANROOM.md
 /// source 5) read a door's or window's Width and Height parameters, its own
 /// or its type's, where no opening profile gives them (#1016); an instance
@@ -3819,6 +3989,8 @@ pub(crate) fn framing_sets(ifc_type: &str, class: &str) -> Option<FramingSets> {
 /// ([`crate::partition_schema_mvp::beam_line_from_fields`]), whatever the body is
 /// drawn from: a box along the line that is longer than it
 /// ([`BEAM_BOX_BODY_SOURCE`]), or a saved mesh. A beam with no line gets none.
+/// Before either comes the length its record and its drawing symbol give
+/// ([`crate::partition_schema_mvp::BEAM_LENGTH_FIELD`], RE-590), an arc's too.
 /// Its areas and volumes are left out here: that box is not the beam's section.
 /// A framing member's goes in its own set ([`FramingSets`]).
 fn add_beam_length(
@@ -3843,7 +4015,15 @@ fn add_beam_length(
                     _ => None,
                 })
         });
-    let Some(length) = along_axis_length.or_else(|| {
+    let stored = decoded.fields.iter().find_map(|(name, value)| match value {
+        InstanceField::Float { value, .. }
+            if name == crate::partition_schema_mvp::BEAM_LENGTH_FIELD =>
+        {
+            Some(*value)
+        }
+        _ => None,
+    });
+    let Some(length) = stored.or(along_axis_length).or_else(|| {
         crate::partition_schema_mvp::beam_line_from_fields(&decoded.fields).map(|(start, end)| {
             (0..3)
                 .map(|axis| (end[axis] - start[axis]).powi(2))
@@ -3929,8 +4109,9 @@ fn add_beam_common(sets: &mut Vec<PropertySet>, framing: FramingSets, property: 
 /// of the 255 level ones (#1697, RE-428); before it only a level beam got it, 0.
 /// A vertical line gets none: `SlopeCalculator`'s location-line branch takes
 /// the line's angle against its projection on the plan, which a vertical line
-/// does not have, and where the 0 that the two IFC4 exports of `rst_advanced`
-/// 2019 write on its 10 vertical members comes from is not read (#2285).
+/// does not have. The 0 that Revit's exports write on 10 vertical members of `rst_advanced`
+/// 2019 and seven of a roof truss is the slope of the largest face on top of the member, the
+/// calculator's last resort (#2285, RE-590), which isn't read.
 fn add_beam_slope(sets: &mut Vec<PropertySet>, framing: FramingSets, decoded: &DecodedElement) {
     if beam_extrusion_length(sets, framing).is_none() {
         return;
@@ -3964,40 +4145,41 @@ fn add_beam_slope(sets: &mut Vec<PropertySet>, framing: FramingSets, decoded: &D
     );
 }
 
-/// Add an unrotated beam's `Pset_BeamCommon.Roll` 0 to `sets` (W7, RE-276):
-/// revit-ifc's `RollCalculator` (CLEANROOM.md source 5) takes the roll from
-/// the beam's Cross-Section Rotation parameter, in radians, whatever its
-/// value. rvt-rs reads that rotation from the beam's native record
-/// ([`crate::partition_schema_mvp::BEAM_ROTATION_FIELD`]) and writes the roll
-/// of a beam whose rotation is exactly 0, as it is on each of the 291 beams
-/// with a line in the BIM4LCA office and housing, as built and at permit, on
-/// beams written with the length of [`add_beam_length`] (#1697, RE-428). A
-/// rotated beam gets none: no measured beam is rotated, so its roll is not
-/// measured.
+/// Add a beam's `Pset_BeamCommon.Roll` to `sets` (W7, RE-276, RE-590): revit-ifc's
+/// `RollCalculator` (CLEANROOM.md source 5) takes the roll from the beam's Cross-Section
+/// Rotation parameter, in radians, whatever its value. It's
+/// [`crate::partition_schema_mvp::BEAM_ROLL_FIELD`], from the rotation the beam's native record
+/// stores. Revit's export writes that on every framing element of five projects whose rotation
+/// is read, up to 45 degrees either way. Written on beams that have the length of
+/// [`add_beam_length`] (#1697, RE-428).
 fn add_beam_roll(sets: &mut Vec<PropertySet>, framing: FramingSets, decoded: &DecodedElement) {
     if beam_extrusion_length(sets, framing).is_none() {
         return;
     }
-    let unrotated = decoded.fields.iter().any(|(name, value)| {
-        name == crate::partition_schema_mvp::BEAM_ROTATION_FIELD
-            && matches!(value, InstanceField::Float { value, .. } if *value == 0.0)
+    let roll = decoded.fields.iter().find_map(|(name, value)| match value {
+        InstanceField::Float { value, .. }
+            if name == crate::partition_schema_mvp::BEAM_ROLL_FIELD =>
+        {
+            Some(*value)
+        }
+        _ => None,
     });
-    if !unrotated {
+    let Some(roll) = roll else {
         return;
-    }
+    };
     add_beam_common(
         sets,
         framing,
         Property {
             name: "Roll".into(),
-            value: PropertyValue::AngleRadians(0.0),
+            value: PropertyValue::AngleRadians(roll),
         },
     );
 }
 
 /// Add a floor's `Qto_SlabBaseQuantities.GrossArea` to `sets` (#1016,
-/// RE-249): the area of the profile its body extrudes, its outline less its
-/// holes, as Revit's export writes it. Only on a floor drawn as one extrusion,
+/// RE-249): the area of the outline of the profile its body extrudes, its holes
+/// counted in (RE-620). Only on a floor drawn as one extrusion,
 /// or along the plane of its shape-edited corners over the plan profile its
 /// extrusion still holds (#1384) (`single`): a sketch of separate loops is
 /// several elements sharing its `Tag`, and a stair landing's slab gets none
@@ -4049,10 +4231,15 @@ fn add_beam_roll(sets: &mut Vec<PropertySet>, framing: FramingSets, decoded: &De
 /// A roof whose sketch has holes gets its outline's area for `GrossArea`, and
 /// that area times its depth for `GrossVolume`, with the holes left in
 /// (RE-413): Revit's export writes them as openings and takes them off neither,
-/// and takes them off its `NetVolume` alone. A floor's holes are taken off its
-/// `GrossArea` (RE-249). On the BIM4LCA housing as built Revit's `GrossArea`
-/// has the holes off on 8 floors (one or two holes of 0.31 to 4.26 m2) and
-/// leaves them in on its 2 roofs with holes.
+/// and takes them off its `NetVolume` alone. A floor's are counted in too (RE-620), as IFC4
+/// defines a gross area and as Revit's exporters do since 22.7, 23.4 and 24.2. Revit 24.0's took
+/// them off (RE-249), on 8 floors of the BIM4LCA housing as built, but not on its 2 roofs with
+/// holes.
+///
+/// A floor whose sketch isn't read, as on files from before Revit 2024, is drawn as its record's
+/// box, and that says nothing of its area: an L-shaped one has half of it. So such a floor has
+/// neither an area nor a volume from here (`outline_read`), and the shape that Revit saved for it
+/// gives them (RE-609, [`super::mesh_outlines::add_areas`]).
 fn add_slab_gross_area(
     sets: &mut Vec<PropertySet>,
     ifc_type: &str,
@@ -4060,6 +4247,7 @@ fn add_slab_gross_area(
     extrusion: Option<&Extrusion>,
     single: bool,
     shaped_floor: bool,
+    outline_read: bool,
 ) {
     const TOLERANCE_FEET: f64 = 1e-3;
     if ifc_type != "IFCSLAB" || !single {
@@ -4087,14 +4275,10 @@ fn add_slab_gross_area(
     let Some(area) = profile_area(body) else {
         return;
     };
-    // RE-413: a roof's holes are left in its gross quantities. A profile with no
+    // RE-413, RE-620: the holes are counted in its gross quantities. A profile with no
     // holes has no outline of its own to take (its outline is `area`), so the
     // fallback changes nothing for it.
-    let gross = if roof {
-        profile_outline_area(body).unwrap_or(area)
-    } else {
-        area
-    };
+    let gross = profile_outline_area(body).unwrap_or(area);
     let depth = body.height_feet;
     let layers = crate::partition_schema_mvp::element_layers_from_fields(&decoded.fields)
         .filter(|layers| layers.stacked && !layers.layers.is_empty());
@@ -4107,10 +4291,13 @@ fn add_slab_gross_area(
     if roof && !level {
         return;
     }
-    let mut properties = vec![Property {
-        name: "GrossArea".into(),
-        value: PropertyValue::AreaSquareFeet(gross),
-    }];
+    let mut properties = Vec::new();
+    if roof || outline_read {
+        properties.push(Property {
+            name: "GrossArea".into(),
+            value: PropertyValue::AreaSquareFeet(gross),
+        });
+    }
     // A roof's `Perimeter` is its profile's outline length in the file's unit,
     // not the floor's value in feet, and Revit writes it on every roof it
     // writes the area on (RE-235 §5).
@@ -4167,10 +4354,12 @@ fn add_slab_gross_area(
             name: "Depth".into(),
             value: PropertyValue::PositiveLengthFeet(quantity),
         });
-        properties.push(Property {
-            name: "GrossVolume".into(),
-            value: PropertyValue::VolumeCubicFeet(gross * quantity),
-        });
+        if roof || outline_read {
+            properties.push(Property {
+                name: "GrossVolume".into(),
+                value: PropertyValue::VolumeCubicFeet(gross * quantity),
+            });
+        }
     }
     let uncut = decoded.fields.iter().any(|(name, value)| {
         name == crate::partition_schema_mvp::SLAB_UNCUT_FIELD
@@ -4193,13 +4382,16 @@ fn add_slab_gross_area(
         if let Some(thickness) = float(crate::partition_schema_mvp::SLAB_TYPE_THICKNESS_FIELD)
             .filter(|thickness| thickness.is_finite() && *thickness > 0.0)
         {
-            if uncut {
+            if uncut && outline_read {
                 properties.push(Property {
                     name: "NetVolume".into(),
                     value: PropertyValue::VolumeCubicFeet(area * thickness),
                 });
             }
         }
+    }
+    if properties.is_empty() {
+        return;
     }
     sets.push(PropertySet {
         name: "Qto_SlabBaseQuantities".into(),
@@ -4465,7 +4657,10 @@ fn add_ceiling_quantities(
             })
     };
     if layered && from_sketch && uncut {
-        if let Some(area) = measured.and_then(profile_area) {
+        // RE-620: with its holes counted in, as a floor's.
+        let outline =
+            |piece: &Extrusion| profile_outline_area(piece).or_else(|| profile_area(piece));
+        if let Some(area) = measured.and_then(outline) {
             properties.push(Property {
                 name: "GrossArea".into(),
                 value: PropertyValue::AreaSquareFeet(area),
@@ -4485,8 +4680,10 @@ fn add_ceiling_quantities(
 /// RE-247): its `Length`, the distance from its first riser line to its last
 /// ([`crate::partition_schema_mvp::STAIR_RUN_LENGTH_FIELD`]), and its
 /// `NetVolume`, its side views' areas times the run's width, the solids
-/// [`STAIR_RUN_BODY_SOURCE`] draws (one, or a riserless run's treads). None
-/// for a run not drawn from its sketch.
+/// [`STAIR_RUN_BODY_SOURCE`] draws (one, or a riserless run's treads). A run
+/// of a stair that ends in a notch has its length alone here, as its volume is
+/// that of the shape Revit saved for it (RE-604). None for another run that's
+/// not drawn from its sketch.
 fn add_stair_flight_quantities(
     sets: &mut Vec<PropertySet>,
     ifc_type: &str,
@@ -4495,11 +4692,8 @@ fn add_stair_flight_quantities(
     if ifc_type != "IFCSTAIRFLIGHT" || decoded.class != "StairsRun" {
         return;
     }
-    let Some(run) = crate::partition_schema_mvp::stair_run_body_from_fields(&decoded.fields)
-        .filter(|run| run.profile.len() >= 3)
-    else {
-        return;
-    };
+    let run = crate::partition_schema_mvp::stair_run_body_from_fields(&decoded.fields)
+        .filter(|run| run.profile.len() >= 3);
     let length = decoded.fields.iter().find_map(|(name, value)| match value {
         InstanceField::Float { value, .. }
             if name == crate::partition_schema_mvp::STAIR_RUN_LENGTH_FIELD =>
@@ -4508,19 +4702,21 @@ fn add_stair_flight_quantities(
         }
         _ => None,
     });
-    let area: f64 = std::iter::once(&run.profile)
-        .chain(&run.pieces)
-        .map(|ring| {
-            ring.iter()
-                .zip(ring.iter().cycle().skip(1))
-                .map(|(p, q)| p[0] * q[1] - q[0] * p[1])
-                .sum::<f64>()
-                .abs()
-                / 2.0
-        })
-        .sum();
-    let volume = area * run.width_feet;
-    if !(volume.is_finite() && volume > 0.0) {
+    let volume = run.map(|run| {
+        let area: f64 = std::iter::once(&run.profile)
+            .chain(&run.pieces)
+            .map(|ring| {
+                ring.iter()
+                    .zip(ring.iter().cycle().skip(1))
+                    .map(|(p, q)| p[0] * q[1] - q[0] * p[1])
+                    .sum::<f64>()
+                    .abs()
+                    / 2.0
+            })
+            .sum();
+        area * run.width_feet
+    });
+    if volume.is_some_and(|volume| !(volume.is_finite() && volume > 0.0)) {
         return;
     }
     let mut properties: Vec<Property> = length
@@ -4531,10 +4727,13 @@ fn add_stair_flight_quantities(
         })
         .into_iter()
         .collect();
-    properties.push(Property {
+    properties.extend(volume.map(|volume| Property {
         name: "NetVolume".into(),
         value: PropertyValue::VolumeCubicFeet(volume),
-    });
+    }));
+    if properties.is_empty() {
+        return;
+    }
     sets.push(PropertySet {
         name: "Qto_StairFlightBaseQuantities".into(),
         properties,
@@ -4678,8 +4877,8 @@ fn layered_wall(decoded: &DecodedElement) -> bool {
 /// Such a wall is drawn as an extrusion, and revit-ifc's `WallExporter`
 /// (CLEANROOM.md source 5) hands `CreateWallBaseQuantities` the area of its
 /// footprint loop, which becomes `GrossFootprintArea`: its length times its
-/// thickness, Revit's on every one of those walls but the shortest, which is
-/// as long as it is thick and which Revit's export gives none (RE-292).
+/// thickness, Revit's on every one of those walls (RE-292). The one that Revit's
+/// export gives none has a type of three layers (RE-569).
 ///
 /// A wall whose type has several layers gets none of these (RE-405): Revit's
 /// export draws it layer by layer, and the volume of its solid is the sum of
@@ -4742,21 +4941,11 @@ fn add_wall_areas_and_volumes(
         return;
     };
     set.properties.extend(quantities);
-    let along = body.width_feet.max(body.depth_feet);
-    if along > FOOTPRINT_MIN_LENGTH_FACTOR * width {
-        set.properties.push(Property {
-            name: "GrossFootprintArea".into(),
-            value: PropertyValue::AreaSquareFeet(along * width),
-        });
-    }
+    set.properties.push(Property {
+        name: "GrossFootprintArea".into(),
+        value: PropertyValue::AreaSquareFeet(body.width_feet * body.depth_feet),
+    });
 }
-
-/// How many times its thickness a wall must be longer than to get a
-/// `GrossFootprintArea` (RE-292): the one such wall Revit's export writes
-/// none on is as long as it is thick (1.0 times), and the shortest it writes
-/// one on is 3.12 times. Nothing is measured in between; three is a round
-/// bound just under the measured 3.12.
-const FOOTPRINT_MIN_LENGTH_FACTOR: f64 = 3.0;
 
 /// A rectangular wall's `GrossSideArea`, `NetSideArea`, `GrossVolume` and
 /// `NetVolume` (RE-270): the longer side's area twice, the type's `width`
@@ -5758,12 +5947,13 @@ pub const SAVED_MESH_PARTIAL_PREFIX: &str = "partial: ";
 /// The start of the [`SAVED_MESH_REFUSAL_PROPERTY`] of a box body the pass did
 /// not take as a candidate, so that it looked at no saved graphics (#1645):
 /// followed by `whole_drawn_by_its_parts` (a stair or curtain wall whose parts
-/// draw it), `no_location`, `no_element_id` (its Tag is no ElementId) or
+/// draw it), `no_location`, `no_element_id` (its Tag is no ElementId),
+/// `room_mesh_not_measured` (a room, area or MEP space of Revit 2015 to 2022) or
 /// `class_not_in_scope` (a caller asked for the doors and windows only).
 pub const SAVED_MESH_NOT_CANDIDATE_PREFIX: &str = "not_a_candidate: ";
 
 /// The start of the [`SAVED_MESH_REFUSAL_PROPERTY`] of a box body that no pass
-/// offered a saved mesh (#1645): followed by `release_outside_2023_to_2027` (the
+/// offered a saved mesh (#1645): followed by `release_outside_2015_to_2027` (the
 /// release's saved graphics are not read), `release_not_read` (the file's
 /// release could not be read), `saved_meshes_off` (the caller turned the pass
 /// off) or `pass_failed` (the pass stopped on an error, which the export notes
@@ -6062,6 +6252,11 @@ pub const FILLER_OPENING_PROPERTIES: [&str; 7] = [
     "OpeningWidth",
     "OpeningHeight",
 ];
+
+/// The name of the hand-off that says [`FILLER_OPENING_PROPERTIES`] hold the outline
+/// the element's own symbol cuts
+/// (`crate::partition_schema_mvp::FILLER_OPENING_OWN_LOOP_FIELD`, RE-593).
+pub const FILLER_OPENING_OWN_LOOP_PROPERTY: &str = "OpeningOwnLoop";
 
 /// The name of each hand-off holding a door's Width and Height from its type
 /// (RE-187, `crate::partition_schema_mvp::DOOR_TYPE_SIZE_FIELDS`), feet.
@@ -6453,6 +6648,15 @@ fn beam_i_solid(
         depth_feet: beam.length_feet,
     }
 }
+
+/// Property of a sloping beam drawn as its type's section where its record box is too deep
+/// for that section (RE-583), always [`TYPE_SECTION_DEPTH_SOURCE`]: its ends are drawn square,
+/// at the ends of its line, though they may be cut plumb. So it gets no quantity that rests on
+/// its length.
+pub const SECTION_DEPTH_SOURCE_PROPERTY: &str = "SectionDepthSource";
+
+/// See [`SECTION_DEPTH_SOURCE_PROPERTY`].
+pub const TYPE_SECTION_DEPTH_SOURCE: &str = "type_section";
 
 /// The `SectionShape` of a beam drawn as its type's rectangular tube (#1698).
 pub const TUBE_SECTION_SHAPE: &str = "RectangleHollow";
@@ -7240,11 +7444,12 @@ pub const WALL_CENTRELINE_BODY_SOURCE: &str = "partition_wall_centreline";
 pub const WALL_TAPERED_BODY_SOURCE: &str = "partition_wall_tapered_section";
 
 /// `BodySource` of a wall drawn from its centreline whose layers end where
-/// its layered butt joins put them (RE-71).
+/// its layered butt joins put them (RE-71), or aren't all as high (RE-564).
 pub const WALL_LAYER_JOIN_BODY_SOURCE: &str = "partition_wall_centreline_layer_joins";
 
 /// Property of a wall whose layers interlock with another's at a corner over only
-/// a part of its height ([`WALL_LAYER_JOIN_HEIGHT_SOURCE`], RE-521): its body is
+/// a part of its height ([`WALL_LAYER_JOIN_HEIGHT_SOURCE`], RE-521), or aren't all as high
+/// ([`WALL_LAYER_HEIGHT_SOURCE`], RE-564): its body is
 /// pieces standing on each other, and its `extrusion` is still the whole prism.
 pub const WALL_LAYER_JOIN_HEIGHT_SOURCE_PROPERTY: &str = "LayerJoinHeightSource";
 
@@ -7252,9 +7457,17 @@ pub const WALL_LAYER_JOIN_HEIGHT_SOURCE_PROPERTY: &str = "LayerJoinHeightSource"
 /// the wall it meets.
 pub const WALL_LAYER_JOIN_HEIGHT_SOURCE: &str = "wall_corner_shared_height";
 
+/// [`WALL_LAYER_JOIN_HEIGHT_SOURCE_PROPERTY`]: how far each layer goes below or above the
+/// wall, or stops short of it, as the wall and its type say (RE-564).
+pub const WALL_LAYER_HEIGHT_SOURCE: &str = "wall_layer_extensions";
+
 /// [`WALL_LAYER_JOIN_HEIGHT_SOURCE_PROPERTY`]: all but the height of an opening that
 /// takes the wall's whole end, where Revit's export has no layer beyond it (RE-521).
 pub const WALL_LAYER_JOIN_END_AT_OPENING: &str = "wall_end_at_opening";
+
+/// [`WALL_LAYER_JOIN_HEIGHT_SOURCE_PROPERTY`]: all but what's over the lower top a wall has
+/// under a floor that covers its whole end (RE-565).
+pub const WALL_LAYER_JOIN_END_AT_FLOOR: &str = "wall_end_at_floor";
 
 /// `BodySource` of a curved wall drawn as the ring sector its arc makes
 /// (RE-75).
@@ -7422,11 +7635,6 @@ fn wall_centreline_body(
     {
         ([x, y], run_from_width)
     } else {
-        // RE-364: where nothing marks a slanted wall, a box that does not
-        // close on the line's rectangle may be one.
-        if axis.box_must_close {
-            return None;
-        }
         // A box far wider than the line's own rectangle holds a body that
         // is not that rectangle: a leaning or profiled wall.
         let limit = 2.0 * thickness.max(1.0);
@@ -7525,7 +7733,7 @@ fn tapered_wall_solid(
     if area < 0.0 {
         points.reverse();
     }
-    (run > 0.0 && height > 0.0).then(|| entities::SolidShape::PlacedExtrusion {
+    (run > 0.0 && height > 0.0).then_some(entities::SolidShape::PlacedExtrusion {
         profile: entities::ProfileDef::ArbitraryClosed { points },
         origin_feet: [-run / 2.0, 0.0, 0.0],
         axis: [1.0, 0.0, 0.0],
@@ -7539,12 +7747,16 @@ fn tapered_wall_solid(
 /// band per layer across the wall. An end no layered join decides keeps
 /// `body`'s end for every layer.
 ///
+/// It holds the wall's `layers`, which are next to each other: all of them but where some are
+/// not as high as the wall (RE-564).
+///
 /// `None` when the layers do not add up to the body's thickness, the
 /// exterior is not across the line, or a layer would have no length.
 fn layered_wall_profile(
     body: &WallCentrelineBody,
     axis: &crate::partition_schema_mvp::WallAxis,
     ends: &crate::partition_schema_mvp::WallLayerEnds,
+    layers: std::ops::Range<usize>,
 ) -> Option<Vec<(f64, f64)>> {
     let [sx, sy] = axis.start;
     let length = (axis.end[0] - sx).hypot(axis.end[1] - sy);
@@ -7570,6 +7782,11 @@ fn layered_wall_profile(
     let mut top = total / 2.0;
     let mut bands = Vec::with_capacity(ends.widths.len());
     for (index, width) in ends.widths.iter().enumerate() {
+        let upper = top;
+        top -= width;
+        if !layers.contains(&index) {
+            continue;
+        }
         // Each layer ends along both of its edges, square or slanted (RE-74).
         let low = start.as_ref().map_or([middle - run / 2.0; 2], |reach| {
             [-reach[index][0], -reach[index][1]]
@@ -7582,8 +7799,7 @@ fn layered_wall_profile(
         {
             return None;
         }
-        bands.push((low, high, top, top - width));
-        top -= width;
+        bands.push((low, high, upper, top));
     }
     // Along the exterior face to the end, down the end's steps, back along
     // the interior face and up the start's steps.
@@ -8082,15 +8298,24 @@ fn element_record_geometry_from_decoded(decoded: &DecodedElement) -> Option<Reco
             .map(|body| (body, section))
     });
     // #1698: a beam whose type is a rectangular tube, drawn as it where its
-    // body along its line is as wide and as deep as the tube's outside.
+    // body along its line is as wide and as deep as the tube's outside, or
+    // slopes (RE-583).
     let tube_beam = beam_closed.and_then(|beam| {
         let section = crate::partition_schema_mvp::hollow_section_from_fields(&decoded.fields)?;
         let near = |a: f64, b: f64| (a - b).abs() <= HOLLOW_SECTION_BOX_TOLERANCE_FEET;
-        (class == "StructuralFraming"
-            && i_beam.is_none()
-            && near(beam.width_feet, section.width_feet)
-            && near(beam.depth_feet, section.height_feet))
-        .then_some((beam, section))
+        if class != "StructuralFraming"
+            || i_beam.is_some()
+            || !near(beam.width_feet, section.width_feet)
+        {
+            return None;
+        }
+        let body = if near(beam.depth_feet, section.height_feet) {
+            Some(beam)
+        } else {
+            let (start, _) = beam_line?;
+            crate::partition_beam_axes::sloping_section(beam, section.height_feet, start)
+        };
+        body.map(|body| (body, section))
     });
     // RE-104: an upright structural column whose type is an I section,
     // turned to its X axis where that fills its record box.
@@ -8180,7 +8405,9 @@ fn element_record_geometry_from_decoded(decoded: &DecodedElement) -> Option<Reco
                 || (body.depth_feet - depth).abs() > 1e-9
         });
     let wall_profile = match (wall_centreline, wall_axis, layer_ends.as_ref()) {
-        (Some(body), Some(axis), Some(ends)) => layered_wall_profile(&body, &axis, ends),
+        (Some(body), Some(axis), Some(ends)) => {
+            layered_wall_profile(&body, &axis, ends, 0..ends.widths.len())
+        }
         _ => None,
     };
     // The plans of those pieces, in the body's frame, which is the box's where the two
@@ -8192,7 +8419,11 @@ fn element_record_geometry_from_decoded(decoded: &DecodedElement) -> Option<Reco
             .map(|band| {
                 Some(wall_corner_bands::Band {
                     top_feet: band.top_feet,
-                    outline: layered_wall_profile(&body, &axis, &band.ends)?,
+                    outlines: wall_corner_bands::runs(&band.present)
+                        .into_iter()
+                        .map(|layers| layered_wall_profile(&body, &axis, &band.ends, layers))
+                        .collect::<Option<_>>()?,
+                    whole: band.present.iter().all(|there| *there),
                 })
             })
             .collect::<Option<Vec<_>>>()
@@ -8666,6 +8897,12 @@ fn element_record_geometry_from_decoded(decoded: &DecodedElement) -> Option<Reco
                 value,
             });
         }
+        if crate::partition_schema_mvp::filler_opening_is_own_loop(&decoded.fields) {
+            handoffs.push(Property {
+                name: FILLER_OPENING_OWN_LOOP_PROPERTY.into(),
+                value: PropertyValue::Boolean(true),
+            });
+        }
     }
     // RE-165 (B44): a pipe fitting reports its nominal size, the one diameter
     // its connectors give. Revit's IFC2X3 export writes it in
@@ -8920,14 +9157,28 @@ fn element_record_geometry_from_decoded(decoded: &DecodedElement) -> Option<Reco
                 .sqrt(),
             _ => beam.length_feet,
         };
+        // RE-583: a sloping beam's type gives its depth where its box is too deep for it.
+        let of_type = i_beam
+            .map(|(body, _)| body)
+            .or(tube_beam.map(|(body, _)| body))
+            .filter(|body| !body.is_horizontal() && body.depth_feet < beam.depth_feet);
         for (name, value) in [
             ("AxisLength", axis_length),
             ("SectionWidth", beam.width_feet),
-            ("SectionDepth", beam.depth_feet),
+            (
+                "SectionDepth",
+                of_type.map_or(beam.depth_feet, |body| body.depth_feet),
+            ),
         ] {
             properties.push(Property {
                 name: name.into(),
                 value: PropertyValue::LengthFeet(value),
+            });
+        }
+        if of_type.is_some() {
+            properties.push(Property {
+                name: SECTION_DEPTH_SOURCE_PROPERTY.into(),
+                value: PropertyValue::Text(TYPE_SECTION_DEPTH_SOURCE.into()),
             });
         }
         if beam_longer.is_some() {

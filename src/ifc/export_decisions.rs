@@ -34,7 +34,8 @@
 //!   (`element_record_without_element_id`, `element_record_without_volume`,
 //!   `element_record_in_non_primary_design_option`,
 //!   `element_record_not_in_export_phase`, `room_not_in_export_phase`,
-//!   `element_record_empty_curtain_panel`) name the frame their scan read. A
+//!   `element_record_empty_curtain_panel`, `element_record_category_not_read`)
+//!   name the frame their scan read. A
 //!   scan that finds an element framed in several partitions keeps the last
 //!   frame in scan order, partition number and then offset, with no test of
 //!   vertical extent. The frame the provenance table names for an exported
@@ -80,10 +81,11 @@ pub const MAX_DECISIONS_PER_REASON: usize = 5_000;
 
 /// The reasons whose `detail` is a code rvt-rs writes, not text from the
 /// project, so [`ExportDecisionLog::anonymize`] keeps it.
-const CODE_DETAIL_REASONS: [&str; 8] = [
+const CODE_DETAIL_REASONS: [&str; 9] = [
     "area_without_proven_body",
     "area_body_refused",
     "body_is_record_box",
+    "grid_line_alone_in_its_direction",
     "slab_shape_refused",
     "wall_base_cut_refused",
     "wall_end_extension_refused",

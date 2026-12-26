@@ -1,5 +1,6 @@
 //! The openings each element is voided by, cut out of its drawn body for the
-//! viewer's GLB ([`super::gltf`]).
+//! viewer's GLB ([`super::gltf`]), and out of a wall's saved mesh to see whether
+//! that has them already ([`super::mesh_wall_ends`], RE-584).
 //!
 //! The STEP file keeps an element's body whole and voids it through
 //! `IfcRelVoidsElement`, which an IFC viewer subtracts. The GLB has no such
@@ -20,7 +21,7 @@ use super::body_geometry::{Mesh, Placement, Point2, exact_section};
 use super::entities::{Extrusion, IfcEntity, OpeningCut, ProfileDef};
 use crate::vector_math::{cross, dot, sub};
 use std::cell::Cell as Counter;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Distance within which a point lies on a plane, feet (0.03 mm). Revit
 /// saves an opening that ends at its wall's face a few hundred-thousandths of
@@ -544,35 +545,52 @@ fn inside_mesh(
     }
     // A piece lying on a face of the body that faces it, to within
     // [`ON_PLANE_FEET`], is where that face was cut away with the opening: it
-    // is dropped. Any other piece faces into the void with the body's
+    // is dropped. One lying on a side of a hole the body already has takes the
+    // place of that side, which was cut away as well, wherever within that
+    // distance it stood. Any other piece faces into the void with the body's
     // material behind it, tested just behind its centre.
     let mut kept = Vec::new();
     for piece in pieces {
-        // Both tests read every triangle.
-        steps.take(mesh.triangles.len().saturating_mul(2))?;
+        // Each of the three tests reads every triangle.
+        steps.take(mesh.triangles.len().saturating_mul(3))?;
         let Some(normal) = unit(newell(&piece)) else {
             continue;
         };
         let centre = polygon_centre(&piece);
-        if !on_surface(mesh, centre, normal)
-            && winding_number(mesh, sub(centre, scale(normal, BEHIND_FEET))) > 0.5
-        {
+        let has = |facing: Facing| on_surface(mesh, centre, normal, facing);
+        let behind = || winding_number(mesh, sub(centre, scale(normal, BEHIND_FEET))) > 0.5;
+        if !has(Facing::Against) && (has(Facing::Along) || behind()) {
             kept.push(piece);
         }
     }
     Some(kept)
 }
 
+/// Which way a face of the body looks, beside a face of an opening.
+#[derive(Clone, Copy)]
+enum Facing {
+    /// The other way: it's the face of the body the opening ends at.
+    Against,
+    /// The same way: it's a side of a hole the body already has.
+    Along,
+}
+
+/// How far from 1 the cosine between a side of a hole and the opening's own face may be. The
+/// side of a layer 15 mm thick, with corners 0.03 mm off, leans by 0.004.
+const SIDE_COSINE: f64 = 1e-4;
+
 /// Whether `p`, on a plane facing `normal`, lies on a triangle of `mesh` in
-/// that plane facing the other way, to within [`ON_PLANE_FEET`]: on the face
-/// of the body the opening ends at. A triangle facing the same way is a side
-/// of a hole the body already has, which the reveal takes the place of.
-fn on_surface(mesh: &Mesh, p: [f64; 3], normal: [f64; 3]) -> bool {
+/// that plane that looks the way `facing` says, to within [`ON_PLANE_FEET`].
+fn on_surface(mesh: &Mesh, p: [f64; 3], normal: [f64; 3], facing: Facing) -> bool {
     triangles_of(mesh).any(|[a, b, c]| {
         let Some(n) = unit(cross(sub(b, a), sub(c, a))) else {
             return false;
         };
-        if dot(n, normal) > -1.0 + 1e-9 || dot(n, sub(p, a)).abs() > ON_PLANE_FEET {
+        let looks = match facing {
+            Facing::Against => dot(n, normal) <= -1.0 + 1e-9,
+            Facing::Along => dot(n, normal) >= 1.0 - SIDE_COSINE,
+        };
+        if !looks || dot(n, sub(p, a)).abs() > ON_PLANE_FEET {
             return false;
         }
         // Inside the triangle, edges included, to within the tolerance.
@@ -728,7 +746,47 @@ pub(crate) enum Openings {
 /// writer writes, where it writes it. A host whose openings coincide keeps
 /// one of each.
 pub(crate) fn openings_by_host(model: &IfcModel) -> BTreeMap<usize, Openings> {
+    gather(model).0
+}
+
+/// [`openings_by_host`], and the hosts of an opening whose outline makes no prism.
+fn gather(model: &IfcModel) -> (BTreeMap<usize, Openings>, BTreeSet<usize>) {
     let mut by_host: BTreeMap<usize, Openings> = BTreeMap::new();
+    let mut unread = BTreeSet::new();
+    for (index, entity) in model.entities.iter().enumerate() {
+        let Some((host, prism)) = opening_of(model, index, entity) else {
+            continue;
+        };
+        let Some(prism) = prism else {
+            unread.insert(host);
+            continue;
+        };
+        let openings = by_host
+            .entry(host)
+            .or_insert_with(|| Openings::Kept(Vec::new()));
+        let Openings::Kept(list) = openings else {
+            continue;
+        };
+        if list.iter().any(|known| known.same_as(&prism)) {
+            continue;
+        }
+        if list.len() == MAX_BODY_OPENINGS {
+            *openings = Openings::TooMany;
+            continue;
+        }
+        list.push(prism);
+    }
+    (by_host, unread)
+}
+
+/// The element that `entity`, the one at `index`, is an opening in or fills one of, and that
+/// opening in the element's frame, or none where its outline makes no prism. `None` for an
+/// entity with no opening.
+fn opening_of(
+    model: &IfcModel,
+    index: usize,
+    entity: &IfcEntity,
+) -> Option<(usize, Option<OpeningPrism>)> {
     let placement_of = |index: usize| match model.entities.get(index) {
         Some(IfcEntity::BuildingElement {
             location_feet,
@@ -737,15 +795,14 @@ pub(crate) fn openings_by_host(model: &IfcModel) -> BTreeMap<usize, Openings> {
         }) => Some(Placement::new(*location_feet, *rotation_radians)),
         _ => None,
     };
-    for (index, entity) in model.entities.iter().enumerate() {
-        let found = match entity {
-            IfcEntity::BuildingElement {
-                ifc_type,
-                host_element_index: Some(host),
-                extrusion: Some(extrusion),
-                ..
-            } => {
-                let own = placement_of(index);
+    match entity {
+        IfcEntity::BuildingElement {
+            ifc_type,
+            host_element_index: Some(host),
+            extrusion,
+            ..
+        } => {
+            let prism = extrusion.as_ref().and_then(|extrusion| {
                 let cut = model.opening_cuts.get(&index);
                 let prism = if ifc_type == "IFCOPENINGELEMENT" {
                     standing_opening(extrusion, cut)
@@ -753,25 +810,24 @@ pub(crate) fn openings_by_host(model: &IfcModel) -> BTreeMap<usize, Openings> {
                     filled_opening(extrusion, cut)
                 };
                 // From the element's frame to the host's.
-                match (prism, own, placement_of(*host)) {
-                    (Some(prism), Some(own), Some(host_placement)) => prism
-                        .mapped(|p| to_local(&host_placement, own.apply(p)))
-                        .map(|prism| (*host, prism)),
-                    _ => None,
-                }
-            }
-            IfcEntity::VoidOpening {
-                host,
-                outline_feet,
-                depth_feet,
-                ..
-            }
-            | IfcEntity::HostedCutOpening {
-                host,
-                outline_feet,
-                depth_feet,
-                ..
-            } => OpeningPrism::new(
+                let (own, host_placement) = (placement_of(index)?, placement_of(*host)?);
+                prism?.mapped(|p| to_local(&host_placement, own.apply(p)))
+            });
+            Some((*host, prism))
+        }
+        IfcEntity::VoidOpening {
+            host,
+            outline_feet,
+            depth_feet,
+            ..
+        }
+        | IfcEntity::HostedCutOpening {
+            host,
+            outline_feet,
+            depth_feet,
+            ..
+        } => {
+            let prism = OpeningPrism::new(
                 outline_feet,
                 &OutlineFrame {
                     origin: [0.0; 3],
@@ -779,50 +835,82 @@ pub(crate) fn openings_by_host(model: &IfcModel) -> BTreeMap<usize, Openings> {
                     v: [0.0, 1.0, 0.0],
                 },
                 [0.0, 0.0, *depth_feet],
-            )
-            .map(|prism| (*host, prism)),
-            IfcEntity::WallProfileOpening {
-                host,
-                outline_feet,
-                axis_turn_radians,
-                plane_offset_feet,
-                thickness_feet,
-                ..
+            );
+            Some((*host, prism))
+        }
+        IfcEntity::WallProfileOpening {
+            host,
+            outline_feet,
+            axis_turn_radians,
+            plane_offset_feet,
+            thickness_feet,
+            ..
+        }
+        | IfcEntity::WallCutOpening {
+            host,
+            outline_feet,
+            axis_turn_radians,
+            plane_offset_feet,
+            thickness_feet,
+            ..
+        } => {
+            // One with no outline is left out of the file.
+            if outline_feet.is_empty() {
+                return None;
             }
-            | IfcEntity::WallCutOpening {
-                host,
-                outline_feet,
-                axis_turn_radians,
-                plane_offset_feet,
-                thickness_feet,
-                ..
-            } => wall_plane_opening(
+            let prism = wall_plane_opening(
                 outline_feet,
                 *axis_turn_radians,
                 *plane_offset_feet,
                 *thickness_feet,
-            )
-            .map(|prism| (*host, prism)),
-            _ => None,
-        };
-        if let Some((host, prism)) = found {
-            let openings = by_host
-                .entry(host)
-                .or_insert_with(|| Openings::Kept(Vec::new()));
-            let Openings::Kept(list) = openings else {
-                continue;
-            };
-            if list.iter().any(|known| known.same_as(&prism)) {
-                continue;
-            }
-            if list.len() == MAX_BODY_OPENINGS {
-                *openings = Openings::TooMany;
-                continue;
-            }
-            list.push(prism);
+            );
+            Some((*host, prism))
+        }
+        _ => None,
+    }
+}
+
+/// Every opening of a model, to see what a body has left of it.
+#[derive(Debug)]
+pub(crate) struct OpeningCutter {
+    by_host: BTreeMap<usize, Openings>,
+    /// The hosts of an opening that can't be read.
+    unread: BTreeSet<usize>,
+    steps: Steps,
+}
+
+impl OpeningCutter {
+    pub(crate) fn new(model: &IfcModel) -> Self {
+        let (by_host, unread) = gather(model);
+        let steps = Steps::new(by_host.len());
+        Self {
+            by_host,
+            unread,
+            steps,
         }
     }
-    by_host
+
+    /// Whether an opening is written in the element at `index`.
+    pub(crate) fn opens(&self, index: usize) -> bool {
+        self.by_host.contains_key(&index) || self.unread.contains(&index)
+    }
+
+    /// `mesh`, a body of the element at `index` in that element's own frame, less every
+    /// opening written in it: none where one of them can't be read, or cutting them takes
+    /// more than its steps.
+    pub(crate) fn cut(&self, index: usize, mesh: Mesh) -> Option<Mesh> {
+        if self.unread.contains(&index) {
+            return None;
+        }
+        let Some(openings) = self.by_host.get(&index) else {
+            return Some(mesh);
+        };
+        match subtract(&mesh, openings, &self.steps) {
+            Cut::Body(cut) => Some(cut),
+            Cut::Untouched => Some(mesh),
+            Cut::Stopped => None,
+        }
+    }
 }
 
 /// A point in model feet in `placement`'s frame.

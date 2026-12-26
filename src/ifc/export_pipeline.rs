@@ -24,7 +24,7 @@ use crate::control::WalkerControl;
 use crate::reader::UnreadStream;
 use crate::walker::WalkerLimits;
 use crate::{Result, RevitFile};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// Which exporter builds the model.
@@ -48,20 +48,21 @@ pub enum ExportKind {
 #[non_exhaustive]
 pub enum SavedMeshChoice {
     /// Every element whose body would be its record's bounding box, on Revit
-    /// 2023 to 2027, the releases whose saved graphics are read
+    /// 2015 to 2027, the releases whose saved graphics are read
     /// ([`default_scope`]), and the walls that embed a curtain wall where
     /// Revit raised their base, on Revit 2024 to 2027, the releases whose wall
     /// records name what embeds in them (RE-340): `rvt-ifc` with no switch
     /// (#1191; doors and windows alone until then).
     #[default]
     Default,
-    /// Every element whose body would be its record's bounding box, on every
-    /// release, Revit 2015 to 2022 included (RE-342): `rvt-ifc --saved-meshes`.
+    /// Every element whose body would be its record's bounding box (RE-342):
+    /// `rvt-ifc --saved-meshes`. The same as [`Default`](Self::Default) since
+    /// that takes in Revit 2015 to 2022 too (#1158).
     All,
     /// None: every element keeps its record's box, and walls that embed a
     /// curtain wall their record's body (`rvt-ifc --no-saved-meshes`).
     Off,
-    /// Doors and windows only, on Revit 2023 to 2027, and the walls that embed a
+    /// Doors and windows only, on Revit 2015 to 2027, and the walls that embed a
     /// curtain wall as for [`Default`](Self::Default): what `Default` was until
     /// #1191, reading less of the file. No `rvt-ifc` switch selects it.
     DoorsAndWindows,
@@ -83,9 +84,8 @@ pub struct ExportOptions {
     pub saved_meshes: SavedMeshChoice,
     /// Per-graph resource limits for the Saved mesh pass.
     pub saved_mesh_limits: SavedMeshLimits,
-    /// What the Saved mesh pass reads beyond the export's own measured
-    /// behaviour ([`SavedMeshFidelity`], off by default). Available with
-    /// `unstable-research`.
+    /// What the Saved mesh pass reads beside the elements' ordinary graphics
+    /// ([`SavedMeshFidelity`]). Available with `unstable-research`.
     #[cfg(feature = "unstable-research")]
     pub saved_mesh_fidelity: SavedMeshFidelity,
     /// Draw a family instance from its family's own extrusions where they
@@ -118,6 +118,10 @@ pub struct ExportOptions {
     pub revit_set_placement: bool,
     /// Leave out the base quantities (`--no-base-quantities`).
     pub no_base_quantities: bool,
+    /// Leave out the reinforcing bars and the groups of them (`--no-reinforcement`, #1829),
+    /// before their lines, shapes and types are read. The diagnostics count the elements left
+    /// out, as the `skipped` item `element_record_reinforcement_off`.
+    pub no_reinforcement: bool,
     /// Export this project phase, by its name (exactly) or its ElementId,
     /// instead of the project's last (`--phase`,
     /// [`RevitFile::set_export_phase`]). An unknown phase is
@@ -173,6 +177,7 @@ impl Default for ExportOptions {
             revit_property_sets: false,
             revit_set_placement: false,
             no_base_quantities: false,
+            no_reinforcement: false,
             phase: None,
             element_provenance: false,
             export_decisions: false,
@@ -250,6 +255,13 @@ impl ExportOptions {
     #[must_use]
     pub fn with_no_base_quantities(mut self, no_base_quantities: bool) -> Self {
         self.no_base_quantities = no_base_quantities;
+        self
+    }
+
+    /// Whether the reinforcing bars are left out.
+    #[must_use]
+    pub fn with_no_reinforcement(mut self, no_reinforcement: bool) -> Self {
+        self.no_reinforcement = no_reinforcement;
         self
     }
 
@@ -386,17 +398,16 @@ pub enum ExportNote {
         /// The reason.
         error: String,
     },
-    /// The copies of the multistory stairs a file keeps (#1977, RE-463).
+    /// The copies of the stairs that repeat on other storeys (#1977, RE-642).
     #[non_exhaustive]
     MultistoryStairs {
-        /// Multistory groups in the file.
+        /// Stairs that repeat.
         groups: usize,
-        /// Copies written, each of a stair with its parts on a Level above.
+        /// Copies written, each of a stair with its parts on another Level.
         copies: usize,
         /// Entities the copies added.
         entities: usize,
-        /// Spans and stairs left uncopied, for want of a rule that reaches
-        /// them.
+        /// Copies not written.
         left_out: usize,
     },
     /// The multistory stairs could not be read; no copy was written.
@@ -501,6 +512,13 @@ pub enum ExportNote {
     /// that offset, which this export does not, so the building lands that far
     /// from where that export places it (#2218). The note carries no value.
     SiteOffsetNotWritten,
+    /// Without the saved graphics, what a device is nested in could not be read either: every
+    /// device is written.
+    #[non_exhaustive]
+    NestedDevicesSkipped {
+        /// The reason.
+        error: String,
+    },
 }
 
 impl ExportNote {
@@ -532,6 +550,7 @@ impl ExportNote {
             | Self::FamilyExtrusionsSkipped { error }
             | Self::RevitPropertySetsSkipped { error }
             | Self::NestedPartsSkipped { error }
+            | Self::NestedDevicesSkipped { error }
             | Self::RevitSetPlacementSkipped { error }
             | Self::MultistoryStairsSkipped { error }
             | Self::EmbedHostBodiesSkipped { error } => Some(error),
@@ -590,6 +609,10 @@ impl fmt::Display for ExportNote {
             Self::NestedPartsSkipped { error } => {
                 write!(f, "nested family instances not related: {error}")
             }
+            Self::NestedDevicesSkipped { error } => write!(
+                f,
+                "devices nested in another not told apart, all are written: {error}"
+            ),
             Self::RevitSetPlacement {
                 elements,
                 properties,
@@ -609,7 +632,7 @@ impl fmt::Display for ExportNote {
                 left_out,
             } => write!(
                 f,
-                "{copies} multistory stair copies written in {groups} groups ({entities} entities; their GlobalIds are derived from their originals', not Revit's; {left_out} spans or stairs left uncopied)"
+                "{groups} stairs repeat on other storeys: {copies} copies written ({entities} entities), {left_out} not written"
             ),
             Self::MultistoryStairsSkipped { error } => {
                 write!(f, "multistory stairs written once: {error}")
@@ -797,6 +820,7 @@ fn run_export_steps(
     if let Some(phase) = &options.phase {
         rf.set_export_phase(phase)?;
     }
+    rf.set_reinforcement_off(options.no_reinforcement);
     // #1360: the readers note the copy they take each value from only when the
     // table that lists them is asked for.
     rf.record_value_sources(options.element_provenance && options.kind != ExportKind::Placeholder);
@@ -845,7 +869,7 @@ fn run_export_steps(
         }
     }
 
-    // #1977: the groups of the multistory stairs are read here, while the
+    // #1977: the stairs that repeat are read here, while the
     // handle still holds the partitions' inflated copies, which the
     // saved-graphics pass below lets go: a read after it inflates the whole
     // file again for these records alone.
@@ -854,6 +878,17 @@ fn run_export_steps(
     } else {
         Ok(None)
     };
+    let railings = match &multistory {
+        Ok(Some(read)) => read.railings(&model),
+        _ => BTreeMap::new(),
+    };
+    let mut railing_copies = super::multistory_stairs::RailingCopies::new();
+
+    // RE-565: a wall's layers don't go on past a floor that covers its whole end. Before the
+    // saved graphics, whose pass writes a wall's quantities by the height it's drawn with.
+    if super::wall_columns::end_layers_at_floors(&mut model) > 0 {
+        recount_exported(&mut diagnostics, &model);
+    }
 
     let scope = match (options.kind, options.saved_meshes) {
         (ExportKind::Placeholder, _) | (_, SavedMeshChoice::Off) => None,
@@ -870,6 +905,7 @@ fn run_export_steps(
     };
     // The elements that draw nothing, by index, where the saved graphics are read.
     let mut draw_nothing: BTreeSet<usize> = BTreeSet::new();
+    let mut graphics_read = false;
     if let Some(scope) = scope {
         #[cfg(feature = "unstable-research")]
         let switches = AttachSwitches::of(&options.saved_mesh_fidelity);
@@ -882,12 +918,15 @@ fn run_export_steps(
             options.saved_mesh_limits,
             AttachSwitches {
                 site_lines: options.site_lines,
+                railings: &railings,
                 ..switches
             },
             control,
         ) {
             Ok(report) => {
+                railing_copies.extend(report.railing_copies);
                 draw_nothing.extend(&report.draw_nothing);
+                graphics_read = scope == SavedMeshScope::All;
                 recount_exported(&mut diagnostics, &model);
                 if report.candidates > 0 {
                     notes.push(ExportNote::SavedMeshes {
@@ -926,11 +965,38 @@ fn run_export_steps(
         let why = if matches!(options.saved_meshes, SavedMeshChoice::Off) {
             "saved_meshes_off"
         } else if rf.basic_file_info().is_ok() {
-            "release_outside_2023_to_2027"
+            "release_outside_2015_to_2027"
         } else {
             "release_not_read"
         };
         if note_not_offered(&mut model, why) > 0 {
+            recount_exported(&mut diagnostics, &model);
+        }
+    }
+
+    // Without the saved graphics nobody can tell whether a device nested in another draws
+    // anything. Most don't (RE-79).
+    if !graphics_read && options.kind != ExportKind::Placeholder {
+        let nested = match super::left_out::nested_devices(rf, &model) {
+            Ok(nested) => nested,
+            Err(error) => {
+                control.check()?;
+                notes.push(ExportNote::NestedDevicesSkipped {
+                    error: format!("{error:#}"),
+                });
+                BTreeSet::new()
+            }
+        };
+        let left_out = super::left_out::leave_out(&mut model, &nested);
+        if !left_out.is_empty() {
+            super::record_left_out(
+                &mut diagnostics.skipped,
+                &mut decisions,
+                super::left_out::NESTED_REASON,
+                None,
+                left_out,
+                super::ClassesBy::Class,
+            );
             recount_exported(&mut diagnostics, &model);
         }
     }
@@ -973,6 +1039,10 @@ fn run_export_steps(
         recount_exported(&mut diagnostics, &model);
     }
 
+    // RE-565: a wall's layers don't go on past a floor that covers its whole end.
+    if super::wall_columns::end_layers_at_floors(&mut model) > 0 {
+        recount_exported(&mut diagnostics, &model);
+    }
     // RE-522: a wall gives way to the columns joined to it. After the saved
     // meshes, which stand a wall of one layer where Revit cut it already.
     if let Some(columns) = rf.wall_columns() {
@@ -1048,11 +1118,12 @@ fn run_export_steps(
     }
 
     if options.revit_property_sets {
-        match super::revit_property_sets::attach(rf, &mut model) {
-            Ok(report) => {
+        match super::revit_property_sets::attach_counting_local_only(rf, &mut model) {
+            Ok((report, local_only_values)) => {
                 // The sets are entities of the model: the counts follow them,
                 // as after every other step that changes the model.
                 recount_exported(&mut diagnostics, &model);
+                diagnostics.revit_property_sets_local_only_values = Some(local_only_values);
                 notes.push(ExportNote::RevitPropertySets {
                     elements: report.elements,
                     types: report.types,
@@ -1126,25 +1197,21 @@ fn run_export_steps(
     }
 
     // #1977: Revit's export writes a multistory stair once per storey. The
-    // groups were read above; the copies are written after the passes above, so
+    // stairs were read above; the copies are written after the passes above, so
     // that a copy is its original as they left it, and before the base
     // quantities are left out, which reaches the copies too.
     match multistory {
         Ok(Some(read)) => {
-            let report = super::multistory_stairs::attach(&mut model, &read);
+            let report = super::multistory_stairs::attach(&mut model, &read, &railing_copies);
             if report.copies > 0 {
                 recount_exported(&mut diagnostics, &model);
             }
-            // A file whose groups need no copy and leave nothing out has
-            // nothing to say, and its diagnostics stay as they were.
-            if report.copies > 0 || !report.left_out.is_empty() {
-                notes.push(ExportNote::MultistoryStairs {
-                    groups: report.groups,
-                    copies: report.copies,
-                    entities: report.entities,
-                    left_out: report.left_out.values().sum(),
-                });
-            }
+            notes.push(ExportNote::MultistoryStairs {
+                groups: report.stairs,
+                copies: report.copies,
+                entities: report.entities,
+                left_out: report.left_out.values().sum(),
+            });
         }
         Ok(None) => {}
         Err(error) => {
@@ -1159,6 +1226,16 @@ fn run_export_steps(
         let left_out = leave_out_base_quantities(&mut model);
         recount_exported(&mut diagnostics, &model);
         notes.push(ExportNote::BaseQuantities { left_out });
+    }
+
+    // RE-589: every element's materials are known, so its body's parts can be held to them.
+    // A viewer keeps what each face names, its paint included.
+    #[cfg(feature = "unstable-research")]
+    let as_drawn = options.saved_mesh_fidelity.part_materials_all;
+    #[cfg(not(feature = "unstable-research"))]
+    let as_drawn = false;
+    if !as_drawn {
+        super::body_styles::settle(&mut model);
     }
 
     // #1360: the model is final, so the bodies the saved graphics and the

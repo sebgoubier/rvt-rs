@@ -53,6 +53,11 @@ lists change:
                        by Tag, held to the 2024 save (#1801): a column's height
                        is the same in every save of a project; each rme sample
                        compares at least its 135 columns (COLUMN_LENGTH_LEAST)
+  rooms                the IfcSpace each element is in, or that it's in none,
+                       by Tag, held to the 2024 save (#2411): what's looked up
+                       by a point needs the Levels' elevations and the rooms'
+                       bodies, which each release has a reader of its own for;
+                       at least ROOMS_LEAST elements are in the same one
 
 Each is paired by `Tag` (the ElementId, which a project keeps across saves)
 with the earlier save's element, and fails on any difference in: its IFC
@@ -157,6 +162,15 @@ READERS_YEAR = 2025
 COLUMN_LENGTH_YEAR = 2024
 COLUMN_LENGTH_LEAST = {"rmeadvancedsampleproject": 135, "rmebasicsampleproject": 135}
 
+# The save the room of each element of a later save is held to, by Tag (#2411): 20 pipe
+# fittings of rme_basic were in a room on 2025 to 2027 and in none on 2024, because the
+# elevation of their Level wasn't known there. The least each project has in the same
+# space in both saves.
+ROOMS_YEAR = 2024
+ROOMS_LEAST = {"racadvancedsampleproject": 134, "rmeadvancedsampleproject": 2220, "rmebasicsampleproject": 2266}
+# The most elements named one by one where rooms differ.
+ROOMS_SHOWN = 20
+
 # Bodies the sample is known to draw by BodySource (Measure run 41988011289,
 # head 1d5bbf03, exported diagnostics; the MEP samples' pipes, run 42063046730,
 # head 3149973f), and outlines by group. rac_advanced's 8 beams RE-328 drew as boxes
@@ -170,12 +184,19 @@ COLUMN_LENGTH_LEAST = {"rmeadvancedsampleproject": 135, "rmebasicsampleproject":
 # from that mesh: 207 more, so 138 along their lines and 232 from saved meshes on every
 # save of 2025 to 2027 (Measure run 47544946149, head d1b35ec6). The floor of 232 fails
 # a change that puts one of them back on its line, and the floor of 138 one that takes any
-# of the 138.
+# of the 138. RE-579 closes the saved mesh of 23 more of rac_advanced's beams, so 6 are along
+# their lines and 31 from saved meshes on every save of 2025 to 2027 (Measure run 51397914687,
+# head b18090e3, the 43 compared all equal to the 2024 save's). RE-581 draws two sloping
+# rafters of those 6 from their meshes, so it's 4 and 33 (Measure run 51424901653, head
+# cc894a59).
+# RE-604 draws rac_basic's two precast runs from their saved meshes, as their stairs end in a
+# notch that a run's sketch doesn't have, so no run of it comes from a sketch any more. The census
+# holds both to the 2025 save's (Measure run 51560185953, head d7611c71).
 MINIMUMS = {
     "racadvancedsampleproject": {
         BEAMS_AND_LANDINGS: {
-            "partition_beam_axis": 29,
-            SAVED_MESH: 8,
+            "partition_beam_axis": 4,
+            SAVED_MESH: 33,
             "native_landing_tread": 5,
         },
         STAIR_RUNS: {"partition_stair_run_sketch": 10},
@@ -184,7 +205,7 @@ MINIMUMS = {
         BEAMS_AND_LANDINGS: {"partition_beam_axis": 138, SAVED_MESH: 232},
         STAIR_RUNS: {"partition_stair_run_sketch": 1},
     },
-    "racbasicsampleproject": {STAIR_RUNS: {"partition_stair_run_sketch": 2}},
+    "racbasicsampleproject": {},
     "rmeadvancedsampleproject": {PIPES: {"partition_pipe_axis": 454}},
     "rmebasicsampleproject": {PIPES: {"partition_pipe_axis": 457}},
 }
@@ -340,6 +361,20 @@ def column_lengths(model):
     return {tag: sorted(values) for tag, values in out.items()}
 
 
+def rooms(model):
+    """Tag -> the GlobalIds of the spaces each contained element is in; none for one on a storey."""
+    out = {}
+    for relation in model.by_type("IfcRelContainedInSpatialStructure"):
+        holder = relation.RelatingStructure
+        for element in relation.RelatedElements:
+            tag = getattr(element, "Tag", None)
+            if tag:
+                held = out.setdefault(tag, set())
+                if holder.is_a("IfcSpace"):
+                    held.add(holder.GlobalId)
+    return out
+
+
 def placement_source(element):
     """The `PlacementAxesSource` of a door or window (RE-347), or None."""
     for rel in element.IsDefinedBy:
@@ -352,14 +387,23 @@ def placement_source(element):
     return None
 
 
+def purlin(member):
+    """Whether a member is a purlin, on the occurrence or, as a 2027 save writes it, on its type."""
+    if member.PredefinedType == "PURLIN":
+        return True
+    kind = ifcopenshell.util.element.get_type(member)
+    return kind is not None and kind.PredefinedType == "PURLIN"
+
+
 def group_of(element, source, resolved, named=False):
     if named:
         return NAMED_ELEMENTS
     if source in SOURCE_GROUP:
         return SOURCE_GROUP[source]
-    # A framing member a later save writes as a purlin (readers_across_saves.CLASS_BY_RELEASE)
-    # is held to the beam its earlier save drew from the same saved mesh.
-    if source == SAVED_MESH and (element.is_a() == "IfcBeam" or (element.is_a() == "IfcMember" and element.PredefinedType == "PURLIN")):
+    # A framing member a 2025 or later save writes as a purlin (RE-507) is held to the beam
+    # its earlier save drew from the same saved mesh. A 2027 save gives PURLIN to the
+    # member's type only.
+    if source == SAVED_MESH and (element.is_a() == "IfcBeam" or (element.is_a() == "IfcMember" and purlin(element))):
         return BEAMS_AND_LANDINGS
     if element.is_a() in OUTLINE_CLASSES and resolved:
         return SKETCH_OUTLINES
@@ -589,8 +633,14 @@ def main():
     not_compared = []
     from readers_across_saves import CLASS_BY_RELEASE
 
-    declared_classes = CLASS_BY_RELEASE.get((project, own_number), {})
+    # The class changes declared for this save, by the earlier save they are held to.
+    declared_classes = {
+        earlier_year: pairs
+        for (name, year, earlier_year), pairs in CLASS_BY_RELEASE.items()
+        if name == project and year == own_number
+    }
     moved_classes = collections.Counter()
+    held_years = set()
 
     def fail(text):
         failures.append(text)
@@ -647,6 +697,7 @@ def main():
             print(f"{group}: not compared, the {year} save's export is missing")
             continue
         earlier_model, reference = earlier[year]
+        held_years.add(year)
         scale_earlier = ifcopenshell.util.unit.calculate_unit_scale(earlier_model)
         compared = collections.Counter()
         how = collections.Counter()
@@ -666,8 +717,8 @@ def main():
             for left, right in zip(chosen[tag], selected):
                 for field, mine, theirs in differences(settings, (scale_candidate, scale_earlier), left, right, how):
                     change = (mine, getattr(left[0], "PredefinedType", None), theirs)
-                    if field == "class" and change in declared_classes:
-                        moved_classes[change] += 1
+                    if field == "class" and change in declared_classes.get(year, {}):
+                        moved_classes[(year, change)] += 1
                         continue
                     ok = False
                     detail = f"{mine} here, {theirs} in the {year} save" if theirs != "" else mine
@@ -748,6 +799,29 @@ def main():
         total += len(both)
     else:
         not_compared.append(f"column lengths (the {COLUMN_LENGTH_YEAR} save is not in this run)")
+    if own_number is not None and own_number <= ROOMS_YEAR:
+        print(f"rooms: not applicable, the {ROOMS_YEAR} save is the reference and this is the {own_year} save")
+    elif ROOMS_YEAR in earlier:
+        mine = rooms(model)
+        theirs = rooms(earlier[ROOMS_YEAR][0])
+        both = sorted(set(mine) & set(theirs), key=lambda tag: (len(tag), tag))
+        differ = [tag for tag in both if mine[tag] != theirs[tag]]
+        named = lambda held: ", ".join(sorted(held)) or "no room"
+        for tag in differ[:ROOMS_SHOWN]:
+            fail(f"rooms: {tag} is in {named(mine[tag])} here and in {named(theirs[tag])} in the {ROOMS_YEAR} save")
+        if len(differ) > ROOMS_SHOWN:
+            fail(f"rooms: {len(differ)} differ in all")
+        inside = sum(1 for tag in both if mine[tag] and mine[tag] == theirs[tag])
+        least = ROOMS_LEAST.get(project, 0)
+        if inside < least:
+            fail(f"rooms: {inside} are in the same space in both saves, fewer than the {least} it holds")
+        print(
+            f"rooms: compared {len(both)} against the {ROOMS_YEAR} save, {len(differ)} differ, {inside} in the same space; "
+            f"{len(set(mine) - set(theirs))} only here, {len(set(theirs) - set(mine))} only there, not scored"
+        )
+        total += len(both)
+    else:
+        not_compared.append(f"rooms (the {ROOMS_YEAR} save is not in this run)")
     if own_number is not None and own_number <= READERS_YEAR:
         print(f"cut openings, ports and properties: not applicable, the {READERS_YEAR} save is the reference of the later saves and this is the {own_year} save")
     elif READERS_YEAR in earlier:
@@ -766,11 +840,15 @@ def main():
         )
     elif READERS_YEAR not in earlier_paths:
         not_compared.append(f"cut openings, ports and properties (the {READERS_YEAR} save is not in this run)")
-    for pair, count in sorted(declared_classes.items()):
-        if moved_classes[pair] != count:
-            fail(f"{moved_classes[pair]} products are {pair[0]} {pair[1]} here and {pair[2]} in an earlier save, where {count} are declared (readers_across_saves.CLASS_BY_RELEASE)")
-        else:
-            print(f"declared class changes: {count} {pair[0]} {pair[1]} here and {pair[2]} in an earlier save, as declared")
+    for year, pairs in sorted(declared_classes.items()):
+        if year not in held_years:
+            continue
+        for pair, count in sorted(pairs.items(), key=str):
+            moved = moved_classes[(year, pair)]
+            if moved != count:
+                fail(f"{moved} products are {pair[0]} {pair[1]} here and {pair[2]} in the {year} save, where {count} are declared (readers_across_saves.CLASS_BY_RELEASE)")
+            else:
+                print(f"declared class changes: {count} {pair[0]} {pair[1]} here and {pair[2]} in the {year} save, as declared")
     if total == 0:
         fail("nothing was compared")
     report_and_exit(failures, not_compared)

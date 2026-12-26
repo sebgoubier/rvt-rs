@@ -36,11 +36,15 @@ use std::sync::Mutex;
 /// 2022 declare exactly those three, and no export reads that route).
 pub const SAVED_GRAPHICS_FIELDS: &[&str] = &[
     "m_3x3",
+    "m_Closed",
+    "m_Degree",
     "m_Envelope",
     "m_GInfo",
     "m_GRepId",
+    "m_Knots",
     "m_NodeArray",
     "m_Periodic",
+    "m_Point",
     "m_Point1",
     "m_Point2",
     "m_Trf",
@@ -50,6 +54,7 @@ pub const SAVED_GRAPHICS_FIELDS: &[&str] = &[
     "m_center",
     "m_comp",
     "m_corners",
+    "m_ctrlPoints",
     "m_dir",
     "m_dirVec",
     "m_elementId",
@@ -107,6 +112,7 @@ pub const SAVED_GRAPHICS_FIELDS: &[&str] = &[
     "m_uParams",
     "m_vParams",
     "m_value",
+    "m_w",
     "m_xLen",
     "m_xVec",
     "m_yLen",
@@ -118,17 +124,8 @@ pub const SAVED_GRAPHICS_FIELDS: &[&str] = &[
 const SAVED_RENDERED_ASSET_FIELDS: &[&str] = &["m_eAssetType", "m_oAsset", "m_pEdges", "m_sName"];
 /// The style of a site family's model lines (#2424), added on that route alone.
 const SITE_LINE_FIELDS: &[&str] = &["m_categoryId"];
-/// The curves only the viewer's route reads (`nurbs_curve`), added on that route alone.
-const VIEWER_CURVE_FIELDS: &[&str] = &[
-    "m_Degree",
-    "m_Knots",
-    "m_Point",
-    "m_basePnt",
-    "m_ctrlPoints",
-    "m_pitchOver2PI",
-    "m_w",
-    "m_xyz",
-];
+/// The helix only the viewer's route reads, added on that route alone.
+const VIEWER_CURVE_FIELDS: &[&str] = &["m_basePnt", "m_pitchOver2PI", "m_xyz"];
 
 fn saved_graphics_fields(_class: &str) -> Option<&'static [&'static str]> {
     Some(SAVED_GRAPHICS_FIELDS)
@@ -412,12 +409,12 @@ fn mesh_elements(
             .report(Stage::SavedMeshes, *done, Some(run.total));
         element
     };
-    if workers() == 1 {
+    if crate::cores::count() == 1 {
         return ids.iter().map(|&id| build(id)).collect::<Result<Vec<_>>>();
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let mut built: Vec<(usize, Result<SavedElement>)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers())
+        let handles: Vec<_> = (0..crate::cores::count())
             .map(|_| {
                 scope.spawn(|| {
                     let mut out = Vec::new();
@@ -440,16 +437,6 @@ fn mesh_elements(
         .into_iter()
         .map(|(_, e)| e)
         .collect::<Result<Vec<_>>>()
-}
-/// Elements mesh independently: spread them over the cores, keeping order.
-/// The browser build (wasm32-unknown-unknown) has no threads, so there, as
-/// on a single core, they mesh one after the other.
-fn workers() -> usize {
-    if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
-        1
-    } else {
-        std::thread::available_parallelism().map_or(1, |n| n.get())
-    }
 }
 pub fn extract(file: &mut RevitFile, options: &Options) -> Result<SavedScene> {
     extract_at_detail(file, options, 3)
@@ -666,7 +653,7 @@ fn extract_impl(
     )?;
     // Freeing the decoded graphs takes seconds on large models: do it aside
     // where there are threads.
-    if workers() > 1 {
+    if crate::cores::count() > 1 {
         std::thread::spawn(move || drop(records));
     }
     Ok(SavedScene {
@@ -1165,7 +1152,7 @@ pub(crate) fn extract_in_batches_with_recovery(
             .collect();
         // Freeing the decoded graphs takes seconds on large models: do it
         // aside where there are threads.
-        if workers() > 1 {
+        if crate::cores::count() > 1 {
             freeing = Some(std::thread::spawn(move || {
                 drop(shared);
                 drop(meshed);

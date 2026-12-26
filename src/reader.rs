@@ -219,6 +219,8 @@ pub struct RevitFile {
     second_prologue_ids: Option<Arc<crate::partition_element_records::SecondPrologueIds>>,
     /// Memoised RE-38 family and type names.
     element_names: Option<Arc<crate::partition_names::ElementNames>>,
+    /// The curtain panel types that are empty ([`RevitFile::memoised_empty_panel_types`]).
+    empty_panel_types: Option<Arc<BTreeSet<u32>>>,
     /// Memoised design option sets and their primary options (RE-40).
     design_options: Option<Arc<crate::partition_design_options::DesignOptions>>,
     /// Memoised phase order and the elements not in the export phase (#328).
@@ -308,10 +310,17 @@ pub struct RevitFile {
     /// The solid each door's or window's family cuts out of its wall, where it
     /// is, in the model's frame (RE-558).
     opening_solids: Option<Arc<BTreeMap<u32, crate::native_symbol_cuts::CutSolid>>>,
-    /// The walls whose type has one layer (RE-520).
-    one_layer_walls: Option<Arc<BTreeSet<u32>>>,
+    /// The bars of each set, from the step that names its element to the one that draws them
+    /// (RE-543).
+    bar_sets: Option<BTreeMap<u64, crate::native_rebar::BarSet>>,
+    /// How many layers the type of each wall has (RE-520, RE-569).
+    wall_layer_counts: Option<Arc<BTreeMap<u32, usize>>>,
     /// The walls whose saved mesh has cuts that no opening is written for (RE-554).
     walls_with_cuts_left_out: Option<Arc<BTreeSet<u32>>>,
+    /// The model groups (RE-599).
+    model_groups: Option<Arc<BTreeMap<u64, crate::native_model_groups::ModelGroup>>>,
+    /// The stairs that repeat ([`Self::remember_repeated_stairs`]).
+    repeated_stairs: Option<Vec<crate::native_multistory_stairs::RepeatedStair>>,
     uneven_rooms: Option<Arc<BTreeSet<u32>>>,
     /// Memoised `Formats/Latest` classes: a dozen partition readers each
     /// read and parsed the schema again for a few class tags.
@@ -385,9 +394,15 @@ pub struct RevitFile {
     /// check.
     host_panel_instances: BTreeMap<String, Vec<crate::partition_element_records::LeftOutElement>>,
     host_panel_error: Option<(usize, String)>,
+    /// Curtain mullions whose host and type could not be checked because the
+    /// native reader refused the file or failed (#1158); they are still
+    /// written, without the plain-host classification.
+    mullion_host_error: Option<(usize, String)>,
     /// Elements a rule of the recovery left out, by the reason the export
     /// diagnostics count them under.
     left_out: BTreeMap<&'static str, Vec<crate::partition_element_records::LeftOutElement>>,
+    /// Whether the recovery leaves the reinforcing bars out ([`Self::set_reinforcement_off`]).
+    reinforcement_off: bool,
     /// The copy of an element's data each reader took a value from, by
     /// ElementId, noted where the reader chose it (#1360). `None` unless the
     /// export asked for the provenance table: the readers then note nothing.
@@ -599,6 +614,7 @@ impl RevitFile {
             partition_strings: None,
             second_prologue_ids: None,
             element_names: None,
+            empty_panel_types: None,
             design_options: None,
             phase_filter: None,
             chosen_export_phase: None,
@@ -622,8 +638,11 @@ impl RevitFile {
             mullion_axes: None,
             wall_columns: None,
             opening_solids: None,
-            one_layer_walls: None,
+            bar_sets: None,
+            wall_layer_counts: None,
             walls_with_cuts_left_out: None,
+            model_groups: None,
+            repeated_stairs: None,
             uneven_rooms: None,
             schema_classes_memo: None,
             layout_release_memo: None,
@@ -648,7 +667,9 @@ impl RevitFile {
             invisible_type_error: None,
             host_panel_instances: BTreeMap::new(),
             host_panel_error: None,
+            mullion_host_error: None,
             left_out: BTreeMap::new(),
+            reinforcement_off: false,
             value_sources: None,
         })
     }
@@ -804,6 +825,14 @@ impl RevitFile {
         self.host_panel_error = Some((checked, error));
     }
 
+    pub(crate) fn mullion_host_error(&self) -> Option<&(usize, String)> {
+        self.mullion_host_error.as_ref()
+    }
+
+    pub(crate) fn note_mullion_host_error(&mut self, checked: usize, error: String) {
+        self.mullion_host_error = Some((checked, error));
+    }
+
     /// The elements a rule of the recovery left out, by reason.
     pub(crate) fn left_out(
         &self,
@@ -817,6 +846,19 @@ impl RevitFile {
         elements: impl IntoIterator<Item = crate::partition_element_records::LeftOutElement>,
     ) {
         self.left_out.entry(reason).or_default().extend(elements);
+    }
+
+    /// Leave the reinforcing bars out of the recovery, or have them again (`rvt-ifc
+    /// --no-reinforcement`, #1829). A change drops the memoised production walk, which holds
+    /// what the other setting wrote.
+    pub(crate) fn set_reinforcement_off(&mut self, off: bool) {
+        if std::mem::replace(&mut self.reinforcement_off, off) != off {
+            self.walk = None;
+        }
+    }
+
+    pub(crate) fn reinforcement_off(&self) -> bool {
+        self.reinforcement_off
     }
 
     /// Forget what an earlier production walk noted for its diagnostics: the
@@ -835,6 +877,7 @@ impl RevitFile {
         self.invisible_type_error = None;
         self.host_panel_instances.clear();
         self.host_panel_error = None;
+        self.mullion_host_error = None;
         self.left_out.clear();
         self.unread_type_doors_windows.clear();
         self.disagreeing_type_texts.clear();
@@ -1203,8 +1246,7 @@ impl RevitFile {
             return Ok(Arc::clone(cached));
         }
         let inflated = self.inflated_partition(name)?;
-        let hits =
-            Arc::new(memchr::memmem::find_iter(inflated.bytes(), header).collect::<Vec<_>>());
+        let hits = Arc::new(crate::cores::places(inflated.bytes(), header));
         let added = hits.len().saturating_mul(size_of::<usize>());
         if self.header_hits_bytes.saturating_add(added) > HEADER_HITS_BUDGET_BYTES {
             self.header_hits.clear();
@@ -1349,19 +1391,61 @@ impl RevitFile {
         self.opening_solids.clone()
     }
 
-    /// Keep the walls whose type has one layer, by ElementId (RE-520).
-    pub(crate) fn remember_one_layer_walls(&mut self, walls: BTreeSet<u32>) {
-        self.one_layer_walls = Some(Arc::new(walls));
+    /// Keep the bars of each set, by its ElementId, for the step that draws them (RE-543).
+    pub(crate) fn keep_bar_sets(&mut self, sets: BTreeMap<u64, crate::native_rebar::BarSet>) {
+        self.bar_sets = Some(sets);
     }
 
-    /// The walls whose type has one layer ([`Self::remember_one_layer_walls`]),
+    /// The bars [`Self::keep_bar_sets`] kept, once: a second export of this handle reads them
+    /// again.
+    pub(crate) fn take_bar_sets(&mut self) -> Option<BTreeMap<u64, crate::native_rebar::BarSet>> {
+        self.bar_sets.take()
+    }
+
+    /// Keep how many layers the type of each wall has, by the wall's ElementId (RE-520).
+    pub(crate) fn remember_wall_layer_counts(&mut self, counts: BTreeMap<u32, usize>) {
+        self.wall_layer_counts = Some(Arc::new(counts));
+    }
+
+    /// How many layers the type of each wall has ([`Self::remember_wall_layer_counts`]),
     /// or none where the partition's wall types were not read.
-    pub(crate) fn one_layer_walls(&self) -> Option<Arc<BTreeSet<u32>>> {
-        self.one_layer_walls.clone()
+    pub(crate) fn wall_layer_counts(&self) -> Option<Arc<BTreeMap<u32, usize>>> {
+        self.wall_layer_counts.clone()
+    }
+
+    /// Keep the model groups that a pass over the records has read (RE-599), and give them back.
+    pub(crate) fn remember_model_groups(
+        &mut self,
+        groups: BTreeMap<u64, crate::native_model_groups::ModelGroup>,
+    ) -> Arc<BTreeMap<u64, crate::native_model_groups::ModelGroup>> {
+        Arc::clone(self.model_groups.insert(Arc::new(groups)))
+    }
+
+    /// The model groups, where a pass has read them ([`Self::remember_model_groups`]).
+    pub(crate) fn model_groups(
+        &self,
+    ) -> Option<Arc<BTreeMap<u64, crate::native_model_groups::ModelGroup>>> {
+        self.model_groups.clone()
+    }
+
+    /// Keep the stairs that repeat, which a pass over the records has read (RE-642).
+    pub(crate) fn remember_repeated_stairs(
+        &mut self,
+        stairs: Vec<crate::native_multistory_stairs::RepeatedStair>,
+    ) {
+        self.repeated_stairs = Some(stairs);
+    }
+
+    /// The stairs that repeat, where a pass has read them ([`Self::remember_repeated_stairs`]).
+    pub(crate) fn repeated_stairs(
+        &self,
+    ) -> Option<&[crate::native_multistory_stairs::RepeatedStair]> {
+        self.repeated_stairs.as_deref()
     }
 
     /// Keep the walls that hold curtain walls alone and lack the opening of one of
-    /// them, by ElementId (RE-554).
+    /// them (RE-554), and those that only doors and windows of other walls cut
+    /// (RE-572), by ElementId.
     pub(crate) fn remember_walls_with_cuts_left_out(&mut self, walls: BTreeSet<u32>) {
         self.walls_with_cuts_left_out = Some(Arc::new(walls));
     }
@@ -1541,6 +1625,19 @@ impl RevitFile {
         let computed =
             Arc::new(crate::partition_names::compute_element_names(self).unwrap_or_default());
         self.element_names = Some(Arc::clone(&computed));
+        computed
+    }
+
+    /// The curtain panel types that fill a grid cell with nothing
+    /// ([`crate::native_instance_types::empty_panel_types`], RE-580), read on the
+    /// first request and shared after. None where the native records can't be read.
+    pub(crate) fn memoised_empty_panel_types(&mut self) -> Arc<BTreeSet<u32>> {
+        if let Some(cached) = &self.empty_panel_types {
+            return Arc::clone(cached);
+        }
+        let computed =
+            Arc::new(crate::native_instance_types::empty_panel_types(self).unwrap_or_default());
+        self.empty_panel_types = Some(Arc::clone(&computed));
         computed
     }
 

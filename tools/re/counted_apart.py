@@ -72,6 +72,26 @@ CATEGORIES = [
         "Revit values known to be wrong, left out (RE-235 §5): Qto_MemberBaseQuantities.CrossSectionArea 10003",
         True),
     category(
+        "qto-written-twice", "qtos", "Quantities the export writes twice with two values",
+        "Revit 2020's and 2021's own exporters write a wall's `NetSideArea` and `NetVolume` twice in one set. The second is the one compared. "
+        "By 21.0 the second `NetSideArea` is the area of the wall's whole surface, where rvt-rs writes that of one side, as the exporters before and after it do. "
+        "A value that differs from the second of two is counted here.",
+        "RE-596",
+        ["quantities Revit's export writes twice with two values, counted apart (RE-596): "],
+        r"^quantities Revit's export writes twice with two values, counted apart \(RE-596\): \S+ (?P<n>\d+)$",
+        "quantities Revit's export writes twice with two values, counted apart (RE-596): Qto_WallBaseQuantities.NetSideArea 155",
+        True),
+    category(
+        "qto-without-holes", "qtos", "A floor's or ceiling's gross area, without the holes",
+        "Revit's exporters before 22.7, 23.4 and 24.2 take the holes in a floor's or ceiling's profile off its `GrossArea`, and so off its `GrossVolume`. "
+        "Later ones don't, as IFC4 defines a gross area, and rvt-rs follows those. A value is counted here only where Revit's is that of the profile in its own export "
+        "without the holes and rvt-rs's is that with them.",
+        "the maintainer, 2026-12-23 (today's value, where an early exporter had a fault since fixed); RE-620",
+        ["gross quantities Revit's export writes without the holes in the profile, counted apart (RE-620): "],
+        r"^gross quantities Revit's export writes without the holes in the profile, counted apart \(RE-620\): \S+ (?P<n>\d+)$",
+        "gross quantities Revit's export writes without the holes in the profile, counted apart (RE-620): Qto_SlabBaseQuantities.GrossArea 5",
+        True),
+    category(
         "qto-openings-unwritten", "qtos", "Quantities on openings rvt-rs does not write",
         "The openings a door or a wall cuts in a further host, and a curtain wall's or a cabinet's cut, which Revit's export writes and rvt-rs does not (RE-338 counts them by reason).",
         "#1165; RE-338",
@@ -81,12 +101,34 @@ CATEGORIES = [
         True),
     category(
         "wall-two-lengths", "qtos", "A wall's Length, where Revit's export may write either of two",
-        "Revit's export writes a wall's `Length` as its curve's length or as that of its curve cut back at its joins, by how it draws the wall. "
-        "Where the two differ nothing in the model says which, so a missing `Length` there is counted apart.",
-        "the maintainer, 2026-10-26; RE-252",
+        "Revit's export writes a wall's `Length` as its curve's length or as that of its curve cut back at its joins. "
+        "A wall of one layer has the second wherever Revit gives it a `Height`, and rvt-rs writes it (RE-601). "
+        "On a wall of several layers the kind of export decides: Revit's Reference View writes the first, its Design Transfer View and a Coordination View the second. "
+        "So where the two differ and rvt-rs writes no `Length`, the missing one is counted apart.",
+        "the maintainer, 2026-10-26; RE-252, RE-601, RE-621",
         ["counted apart (RE-252): ", ("exact", " (none counted apart)")],
         r"^walls whose curve and its cut-back curve differ, either of which Revit's export may write as their Length, counted apart \(RE-252\): (?P<n>\d+)$",
         "walls whose curve and its cut-back curve differ, either of which Revit's export may write as their Length, counted apart (RE-252): 463",
+        True),
+    category(
+        "wall-whole-line", "qtos", "A layered wall's Length, where Revit's export has its whole line's",
+        "rvt-rs gives a wall of several layers the length of its `Axis`, as Revit does in its Design Transfer View. Revit's Reference View has that of the whole "
+        "location line instead, which goes on into the walls it joins. A wall is counted here only where its `Length` in Revit's export isn't that of its own `Axis` "
+        "in the same file, and rvt-rs's is.",
+        "the maintainer, 2026-12-24 (left to another session's sign-off); RE-621",
+        ["which rvt-rs's is, counted apart (RE-621): "],
+        r"^walls of several layers whose Length in Revit's export isn't that of their Axis there, which rvt-rs's is, counted apart \(RE-621\): (?P<n>\d+)$",
+        "walls of several layers whose Length in Revit's export isn't that of their Axis there, which rvt-rs's is, counted apart (RE-621): 202",
+        True),
+    category(
+        "wall-layered-footprint", "qtos", "A layered wall's footprint, which a Reference View leaves out",
+        "Revit's Design Transfer View writes the `GrossFootprintArea` of a wall of several layers, and since 27.3 its Reference View does too. Earlier ones leave it out "
+        "there. rvt-rs writes it (today's value, where an early exporter had a fault since fixed). One is counted here where it's no more than the wall's `Axis` times its "
+        "`Width` in Revit's export; a mitred wall's is less.",
+        "the maintainer, 2026-12-23; RE-621",
+        ["which Revit's Reference View leaves out, counted apart (RE-621): "],
+        r"^footprints of walls of several layers, which Revit's Reference View leaves out, counted apart \(RE-621\): (?P<n>\d+); ",
+        "footprints of walls of several layers, which Revit's Reference View leaves out, counted apart (RE-621): 223; the Axis times the Width there: 223; less, as of a mitred wall: 0; more, or neither there, scored: 0",
         True),
     category(
         "wall-width-other-type", "qtos", "A wall's Width, where the two exports name different types",
@@ -98,8 +140,8 @@ CATEGORIES = [
         "walls the two exports give different types, their differing Width counted apart (RE-253): 1",
         True),
     category(
-        "wall-quantities-other-type", "qtos", "A wall's volumes and side areas, where the two exports name different types",
-        "The same wall's `NetVolume`, `GrossVolume`, `NetSideArea` and `GrossSideArea`: rvt-rs takes them from the mesh Revit saved and the saved type's `Width`, so they follow the saved state, "
+        "wall-quantities-other-type", "qtos", "A wall's volumes and areas, where the two exports name different types",
+        "The same wall's `NetVolume`, `GrossVolume`, `NetSideArea`, `GrossSideArea` and `GrossFootprintArea`: rvt-rs takes them from the mesh Revit saved and the saved type's `Width`, so they follow the saved state, "
         "while Revit's export writes them from the state it was made from.",
         "the maintainer, 2026-11-09; RE-253, RE-388",
         ["their other differing wall quantities counted apart (RE-253, RE-388): "],
@@ -160,14 +202,27 @@ CATEGORIES = [
         "Revit values the saved file does not decide, counted apart (RE-277, #1193): Pset_ColumnCommon.Slope 73",
         True),
     category(
-        "pset-cache-defects", "psets", "Curtain members' IsExternal in an export made from the exporter's own cache",
+        "pset-cache-defects", "psets", "IsExternal values that an exporter took from its own cache",
         "In the exports of an exporter that caches element types (Revit 24.0's, which made the BIM4LCA office's exports, 24.0.5.432), a curtain mullion's or panel's `IsExternal`, and their type's, "
         "is the cache's value, not the model's; the scorer takes an export to be one when a curtain member's type object holds the property itself. "
-        "rvt-rs writes the members' by their curtain wall's value, as later exporters do, and none on the types.",
-        "the maintainer, 2026-10-30; RE-269",
+        "rvt-rs writes the members' by their curtain wall's value, as later exporters do, and none on the types. "
+        "The same cache (Revit 25.0's first exporter has it too, 25.0.2.419) gives a window or a building element proxy false after the first one of its type. "
+        "Where a type's object holds false and one of its elements is external, the others' false is counted here where rvt-rs writes their host's value, true, and so is the type object's.",
+        "the maintainer, 2026-10-30 and 2026-12-23; RE-269, RE-573, RE-576",
         ["Revit values known to be wrong, left out (RE-235 §5, RE-269): "],
         r"^Revit values known to be wrong, left out \(RE-235 §5, RE-269\): \S+ on .+ (?P<n>\d+)$",
         "Revit values known to be wrong, left out (RE-235 §5, RE-269): Pset_MemberCommon.IsExternal on curtain members 10003",
+        True),
+    category(
+        "pset-swapped-with-opening", "psets", "Elements with an opening's common set",
+        "Revit 2021's exporter gives an element `Pset_OpeningElementCommon` instead of its own common set where an opening was written under its ElementId first, "
+        "as for a door that also cuts a second wall which comes before it. All four exports by that version have some, and Revit 2024's have none on 103 openings of the kind. "
+        "The element's own set, which rvt-rs writes, is counted here, and so is the opening's on it.",
+        "RE-602, #2053",
+        ["elements that Revit 2021's export gives an opening's common set instead of their own (RE-602),"],
+        r"^elements that Revit 2021's export gives an opening's common set instead of their own \(RE-602\), "
+        r"not scored: (?P<n1>\d+) Revit values, (?P<n2>\d+) rvt-rs values, on \d+ elements$",
+        "elements that Revit 2021's export gives an opening's common set instead of their own (RE-602), not scored: 17 Revit values, 34 rvt-rs values, on 17 elements",
         True),
     category(
         "pset-property-set-file", "psets", "Values the export's own property set file places",
@@ -253,6 +308,7 @@ KEPT_LINE = "counted apart: lines kept 1"
 NEW_IN_SCRUB = {
     "qto-setup-off", "qto-known-wrong", "qto-openings-unwritten", "qto-own-unit", "pset-sibling-openings",
     "pset-known-wrong", "pset-not-in-file", "pset-cache-defects", "pset-property-set-file", "pset-openings-unwritten", "pset-no-standard-sets",
+    "pset-swapped-with-opening", "qto-written-twice", "qto-without-holes", "wall-whole-line", "wall-layered-footprint",
 }
 NO_SCORE = "-"
 
