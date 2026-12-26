@@ -43,8 +43,9 @@ A view's sun is `View::sun`, from the `SunAndShadowSettings` whose
 `m_ownerDBViewId` names the view: a still time, a one-day or multi-day study
 with its active frame, or a direction with no date. Times are the site's
 standard time, without daylight saving time: on Snowdon Towers and
-`rac_advanced` the stored sunrise and sunset of a day are centred on solar noon
-at the site's longitude.
+`rac_advanced` 2018, 8 of the 9 stored sunrise and sunset pairs are centred on
+solar noon in standard time to within 3 minutes. The ninth, for March 2006 in
+`rac_advanced`, is an hour later.
 
 A sheet is a `DBViewDrafting` record with an `m_sheetNumber`: its number, name,
 date, drawn-by, checked-by, designed-by, approved-by and issue-date fields,
