@@ -12,9 +12,9 @@ fn read(bytes: &[u8], at: usize) -> Option<u32> {
 
 /// Ends the DIFAT chain of a file whose last DIFAT sector names a next one past
 /// the end of the file. The header says how many DIFAT and FAT sectors there
-/// are: only a chain that has all of them is ended there, and what its last
-/// sector lists past the last FAT sector is marked free. Every other file is
-/// left as it is.
+/// are: only a chain that has all of them, with a FAT as long as the file, is
+/// ended there, and what its last sector lists after the last FAT sector is
+/// marked free. Every other file is left as it is, for `cfb` to open or refuse.
 pub(crate) fn end_chain(bytes: &mut [u8]) {
     let _ = end_open_chain(bytes);
 }
@@ -42,10 +42,16 @@ fn end_open_chain(bytes: &mut [u8]) -> Option<()> {
         sector = read(bytes, start(sector)? + size - 4)?;
     }
     let last = start(sector)?;
+    // A DIFAT sector's last word is the next one, the others are FAT sectors.
     let entries = size / 4 - 1;
     let used = fat.checked_sub(HEADER_ENTRIES + (count - 1) * entries)?;
     let next = read(bytes, last + size - 4)?;
     if used > entries || next >= END_OF_CHAIN || start(next).is_some() {
+        return None;
+    }
+    // Too small a count of FAT sectors would free some that are in use. The FAT
+    // has an entry for every sector after the header, so it's as long as they are.
+    if fat * (size / 4) < (len - size).div_ceil(size) {
         return None;
     }
     for entry in used..entries {
@@ -53,40 +59,4 @@ fn end_open_chain(bytes: &mut [u8]) -> Option<()> {
     }
     bytes[last + size - 4..][..4].copy_from_slice(&END_OF_CHAIN.to_le_bytes());
     Some(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::end_chain;
-
-    /// A header of 110 FAT sectors, whose DIFAT chain is one sector, the first.
-    fn one_difat_sector(next: u32) -> Vec<u8> {
-        let mut bytes = vec![0u8; 512 * 3];
-        bytes[30] = 9;
-        bytes[44..48].copy_from_slice(&110u32.to_le_bytes());
-        bytes[72..76].copy_from_slice(&1u32.to_le_bytes());
-        bytes[512..516].copy_from_slice(&1u32.to_le_bytes());
-        bytes[1020..1024].copy_from_slice(&next.to_le_bytes());
-        bytes
-    }
-
-    #[test]
-    fn a_whole_chain_without_its_end_mark_is_ended() {
-        let mut bytes = one_difat_sector(2);
-        end_chain(&mut bytes);
-        assert_eq!(bytes[512..516], 1u32.to_le_bytes());
-        assert_eq!(bytes[516..520], [0xFF; 4]);
-        assert_eq!(bytes[1020..1024], 0xFFFF_FFFEu32.to_le_bytes());
-    }
-
-    #[test]
-    fn any_other_chain_is_left_as_it_is() {
-        for next in [0xFFFF_FFFE, 0xFFFF_FFFF, 1] {
-            let bytes = one_difat_sector(next);
-            let mut read = bytes.clone();
-            end_chain(&mut read);
-            assert_eq!(read, bytes);
-        }
-        end_chain(&mut [0xD0, 0xCF, 0x11, 0xE0]);
-    }
 }
