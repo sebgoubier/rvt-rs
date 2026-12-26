@@ -84,10 +84,12 @@ pub(super) fn recover_2023_records(
         .collect();
     let native_types =
         crate::native_instance_types::instance_types(rf, &untyped).unwrap_or_default();
+    let terrain = rf.terrain_surfaces().then_some(per::TERRAIN_SURFACE);
     let mut unread = Vec::new();
     for record in selected.values() {
         let Some((_, class)) = per::RECOVERED_CATEGORIES
             .iter()
+            .chain(&terrain)
             .find(|(category, _)| *category == record.builtin_category)
         else {
             stages.counts_mut(&record.stream).category_not_exported += 1;

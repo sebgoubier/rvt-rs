@@ -79,11 +79,11 @@ fn keeps_saved_chords(surface: &ParametricSurface) -> bool {
     match surface {
         ParametricSurface::RuledSurf {
             profile1, profile2, ..
-        } => [profile1, profile2].iter().any(|c| {
-            matches!(
-                c,
-                Curve::Hermite { .. } | Curve::Nurbs { .. } | Curve::Helix { .. }
-            )
+        } => [profile1, profile2].iter().any(|c| match c {
+            Curve::Hermite { .. } => true,
+            // Not measured on Revit's exports: the viewer's faces alone meet by it.
+            Curve::Nurbs { .. } | Curve::Helix { .. } => on_viewer_route(),
+            _ => false,
         }),
         ParametricSurface::SurfRev { .. } | ParametricSurface::ConeSurf { .. } => true,
         // Not measured at a plane on this branch (#1941 predates #2099).

@@ -82,9 +82,10 @@ use super::mesh_beam_ends::{self, BeamMesh, move_ends};
 pub use super::mesh_beam_ends::{BeamMeshReading, beam_mesh_reading};
 use super::mesh_outlines::{self, Compared};
 use super::mesh_volume::{
-    BeamQuantities, ColumnQuantities, MESH_LENGTH_REACH, Placed, Prism, all_faces_flat,
-    beam_quantities, box_plan_width, closed_mesh_volume, closes, column_quantities,
-    mullion_surface_area, partner_ends, partners_the_boxes_missed, prism_along, solids_volume,
+    BeamQuantities, ColumnQuantities, MAX_FACES_LOOKED_BEHIND, MESH_LENGTH_REACH, Placed, Prism,
+    all_faces_flat, beam_quantities, box_plan_width, closed_mesh_volume, closes, column_quantities,
+    mullion_surface_area, partner_ends, partners_the_boxes_missed, prism_along,
+    solids_volume_up_to,
 };
 use super::mesh_wall_arcs;
 use super::mesh_wall_ends::{self, WallMesh, WallPrism};
@@ -1285,7 +1286,7 @@ fn attach_impl(
     let release = rf.basic_file_info().map_or(0, |info| info.version);
     let uneven = rf
         .uneven_rooms()
-        .filter(|_| MESH_ROOM_REVIT_VERSIONS.contains(&release))
+        .filter(|_| viewer_faces || MESH_ROOM_REVIT_VERSIONS.contains(&release))
         .unwrap_or_default();
     let mut rooms: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     for (index, entity) in model.entities.iter().enumerate() {
@@ -1354,6 +1355,13 @@ fn attach_impl(
     // outline doesn't. A hole of its own sketch is in the outline.
     let mut outlines: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     let mut reshaped: BTreeMap<usize, mesh_outlines::SavedShape> = BTreeMap::new();
+    // Adding up touching solids grows with the square of their triangles, seconds on a model
+    // of detailed fixtures, for one property: the viewer asks it of the small ones alone.
+    let most_touching = if viewer_faces {
+        VIEWER_SOLIDS_TRIANGLES
+    } else {
+        MAX_FACES_LOOKED_BEHIND
+    };
     let mut open_floors: BTreeSet<usize> = BTreeSet::new();
     // The floors whose sketch isn't read, which take their area from their saved mesh. A
     // foundation slab is a `Floor` of another category, and has no area either way.
@@ -1838,19 +1846,23 @@ fn attach_impl(
             let whole = partial_refusal(&element.meshes, strict).is_none();
             let primitives = &element.meshes.primitives;
             let entity = &mut model.entities[*index];
-            let as_mesh = match whole.then(|| mesh_outlines::compare(entity, primitives)) {
-                Some(Compared::Another(shape)) => {
-                    // One already drawn from its mesh (lot 2b) takes the quantities alone.
-                    let redrawn = mesh_body.is_some() || mesh_outlines::redraw(entity, &shape);
-                    reshaped.insert(*index, shape);
-                    !redrawn
-                }
-                Some(Compared::Open { slopes }) => {
-                    open_floors.insert(*index);
-                    slopes && mesh_body.is_none()
-                }
-                Some(Compared::Same) | None => false,
-            };
+            let as_mesh =
+                match whole.then(|| mesh_outlines::compare(entity, primitives, most_touching)) {
+                    Some(Compared::Another(shape)) => {
+                        // One already drawn from its mesh (lot 2b) takes the quantities alone.
+                        let redrawn = mesh_body.is_some() || mesh_outlines::redraw(entity, &shape);
+                        reshaped.insert(*index, shape);
+                        !redrawn
+                    }
+                    Some(Compared::Open { slopes }) => {
+                        // One already drawn from its mesh keeps its record's quantities.
+                        if mesh_body.is_none() {
+                            open_floors.insert(*index);
+                        }
+                        slopes && mesh_body.is_none()
+                    }
+                    Some(Compared::Same) | None => false,
+                };
             if as_mesh {
                 report.candidates += 1;
                 mesh_body = Some([*index]);
@@ -1863,7 +1875,9 @@ fn attach_impl(
             let whole = partial_refusal(&element.meshes, strict).is_none();
             let primitives = &element.meshes.primitives;
             let shape = whole
-                .then(|| mesh_outlines::saved_shape(&model.entities[*index], primitives))
+                .then(|| {
+                    mesh_outlines::saved_shape(&model.entities[*index], primitives, most_touching)
+                })
                 .flatten();
             floor_shapes.extend(shape.map(|shape| (*index, shape)));
         }
@@ -2051,12 +2065,8 @@ fn attach_impl(
             .then(|| closed_mesh_volume(&vertices, &triangles))
             .flatten();
         // RE-603: solids that touch add up. What else is read off a mesh needs one that shares no edge.
-        // That grows with the square of their triangles, seconds on a model of detailed
-        // fixtures, for one property: the viewer asks it of the small ones alone.
-        let adds_up = flat && (!viewer_faces || triangles.len() <= VIEWER_SOLIDS_TRIANGLES);
         let net_volume = volume.or_else(|| {
-            adds_up
-                .then(|| solids_volume(&vertices, &triangles))
+            flat.then(|| solids_volume_up_to(most_touching, &vertices, &triangles))
                 .flatten()
         });
         let plate_width = volume

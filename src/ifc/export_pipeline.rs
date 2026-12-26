@@ -821,6 +821,8 @@ fn run_export_steps(
         rf.set_export_phase(phase)?;
     }
     rf.set_reinforcement_off(options.no_reinforcement);
+    #[cfg(feature = "unstable-research")]
+    rf.set_terrain_surfaces(options.saved_mesh_fidelity.viewer_faces);
     // #1360: the readers note the copy they take each value from only when the
     // table that lists them is asked for.
     rf.record_value_sources(options.element_provenance && options.kind != ExportKind::Placeholder);

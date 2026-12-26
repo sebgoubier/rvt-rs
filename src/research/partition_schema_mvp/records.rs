@@ -17,7 +17,7 @@ pub fn product_instances_from_partition_records(
     revit_version: u32,
     level_ids: &BTreeSet<u32>,
 ) -> Result<Vec<DecodedElement>> {
-    use crate::partition_element_records::PRODUCT_RECORD_CATEGORIES;
+    use crate::partition_element_records::{PRODUCT_RECORD_CATEGORIES, TERRAIN_SURFACE};
     if !crate::partition_element_records::supports_revit_version(revit_version) {
         return Ok(Vec::new());
     }
@@ -27,7 +27,9 @@ pub fn product_instances_from_partition_records(
     if declared.is_empty() {
         return Ok(Vec::new());
     }
-    let categories: Vec<i64> = PRODUCT_RECORD_CATEGORIES.iter().map(|(c, _)| *c).collect();
+    let terrain = rf.terrain_surfaces().then_some(TERRAIN_SURFACE);
+    let read = || PRODUCT_RECORD_CATEGORIES.into_iter().chain(terrain);
+    let categories: Vec<i64> = read().map(|(c, _)| c).collect();
     let records = crate::partition_element_records::scan_category_records_multi(
         rf,
         revit_version,
@@ -44,7 +46,7 @@ pub fn product_instances_from_partition_records(
             .push(record);
     }
     let mut out = Vec::new();
-    for (category, class) in PRODUCT_RECORD_CATEGORIES {
+    for (category, class) in read() {
         if let Some(records) = by_category.remove(&category) {
             out.extend(instances_from_records(records, class, level_ids));
         }

@@ -22,7 +22,7 @@ use super::entities::{
     BrepTriangle, CurveSegment, IfcEntity, IndexedCurve, ProfileDef, Property, PropertySet,
     PropertyValue,
 };
-use super::mesh_volume::{all_faces_flat, bounded_open_mesh_volume, solids_volume};
+use super::mesh_volume::{all_faces_flat, bounded_open_mesh_volume, solids_volume_up_to};
 use super::saved_meshes::{SAVED_MESH_BODY_SOURCE, local_mesh};
 use crate::native_saved_mesh::Primitive;
 use crate::vector_math::{cross, dot, sub};
@@ -92,8 +92,13 @@ impl SavedShape {
 const SLAB_QUANTITIES: &str = "Qto_SlabBaseQuantities";
 
 /// The saved mesh `primitives` of the floor or ceiling `entity`, measured. None where the mesh
-/// isn't closed, or open by more than slits without an area.
-pub(super) fn saved_shape(entity: &IfcEntity, primitives: &[Primitive]) -> Option<SavedShape> {
+/// isn't closed, or open by more than slits without an area, or is of solids that touch in more
+/// than `most` triangles.
+pub(super) fn saved_shape(
+    entity: &IfcEntity,
+    primitives: &[Primitive],
+    most: usize,
+) -> Option<SavedShape> {
     let IfcEntity::BuildingElement {
         location_feet: Some(origin),
         rotation_radians,
@@ -103,7 +108,7 @@ pub(super) fn saved_shape(entity: &IfcEntity, primitives: &[Primitive]) -> Optio
         return None;
     };
     let (vertices, triangles) = local_mesh(primitives, *origin, *rotation_radians);
-    let volume = solids_volume(&vertices, &triangles)
+    let volume = solids_volume_up_to(most, &vertices, &triangles)
         .or_else(|| bounded_open_mesh_volume(&vertices, &triangles))?;
     let areas = areas(&vertices, &triangles);
     let extent = [0, 1, 2].map(|axis: usize| span(vertices.iter().map(|v| v[axis])));
@@ -142,7 +147,7 @@ pub(super) enum Compared {
 
 /// Hold the outline that the floor or ceiling `entity` is drawn as against its saved mesh
 /// `primitives`.
-pub(super) fn compare(entity: &IfcEntity, primitives: &[Primitive]) -> Compared {
+pub(super) fn compare(entity: &IfcEntity, primitives: &[Primitive], most: usize) -> Compared {
     let IfcEntity::BuildingElement {
         extrusion: Some(body),
         solid_shape: None,
@@ -155,7 +160,7 @@ pub(super) fn compare(entity: &IfcEntity, primitives: &[Primitive]) -> Compared 
     let Some((outer, voids)) = extrusion_rings(body) else {
         return Compared::Same;
     };
-    let Some(shape) = saved_shape(entity, primitives) else {
+    let Some(shape) = saved_shape(entity, primitives, most) else {
         return open_shape(primitives);
     };
     let volume = shape.volume;

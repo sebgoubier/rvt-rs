@@ -391,6 +391,9 @@ pub const OST_TOPOSOLID: i64 = -2_001_079;
 /// subregions, drawn before toposolids came with Revit 2024. A file upgraded to a
 /// later release keeps them.
 pub const OST_TOPOGRAPHY: i64 = -2_001_340;
+/// The class a terrain surface is decoded as where the viewer asks for it
+/// (`RevitFile::set_terrain_surfaces`); an export leaves it unread.
+pub(crate) const TERRAIN_SURFACE: (i64, &str) = (OST_TOPOGRAPHY, "Toposolid");
 /// Autodesk `BuiltInCategory.OST_StructConnections`: the bolts, washers, embeds and studs of
 /// steel and concrete connections, families of their own that are mostly nested in others
 /// (RE-560).
@@ -537,7 +540,7 @@ pub const OST_REBAR: i64 = -2_009_000;
 ///
 /// #2392 adds pipe and duct insulation, each an `IfcCovering` of the host it
 /// insulates.
-pub const PRODUCT_RECORD_CATEGORIES: [(i64, &str); 80] = [
+pub const PRODUCT_RECORD_CATEGORIES: [(i64, &str); 79] = [
     (OST_FURNITURE, "Furniture"),
     (OST_CASEWORK, "Casework"),
     (OST_FURNITURE_SYSTEMS, "FurnitureSystem"),
@@ -578,7 +581,6 @@ pub const PRODUCT_RECORD_CATEGORIES: [(i64, &str); 80] = [
     (OST_HARDSCAPE, "Hardscape"),
     (OST_SITE, "Site"),
     (OST_TOPOSOLID, "Toposolid"),
-    (OST_TOPOGRAPHY, "Toposolid"),
     (OST_VERTICAL_CIRCULATION, "VerticalCirculation"),
     (OST_RAMPS, "Ramp"),
     (OST_STAIRS, "Stair"),
@@ -1609,7 +1611,7 @@ pub(crate) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// The categories the exporter recovers instances of, with the class name
 /// each is decoded as: the architectural core plus
 /// [`PRODUCT_RECORD_CATEGORIES`].
-pub const RECOVERED_CATEGORIES: [(i64, &str); 88] = [
+pub const RECOVERED_CATEGORIES: [(i64, &str); 87] = [
     (OST_WALLS, "Wall"),
     (OST_DOORS, "Door"),
     (OST_WINDOWS, "Window"),
@@ -1658,7 +1660,6 @@ pub const RECOVERED_CATEGORIES: [(i64, &str); 88] = [
     (OST_HARDSCAPE, "Hardscape"),
     (OST_SITE, "Site"),
     (OST_TOPOSOLID, "Toposolid"),
-    (OST_TOPOGRAPHY, "Toposolid"),
     (OST_VERTICAL_CIRCULATION, "VerticalCirculation"),
     (OST_RAMPS, "Ramp"),
     (OST_STAIRS, "Stair"),
@@ -1961,7 +1962,11 @@ pub fn scan_instances_not_written(
             left_out.volumeless.push(element);
         }
     }
+    let terrain_read = rf.terrain_surfaces();
     for record in with_volume.into_values() {
+        if terrain_read && record.builtin_category == OST_TOPOGRAPHY {
+            continue;
+        }
         if let Some(name) = unread_category(record.builtin_category) {
             let element = LeftOutElement::from_record(record, name);
             left_out.unread.push(element);

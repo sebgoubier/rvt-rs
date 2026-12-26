@@ -65,11 +65,22 @@ pub(super) fn closes(vertices: &[[f64; 3]], triangles: &[BrepTriangle]) -> bool 
 /// ([`solid_behind_each_face`]): it's wound inwards, so the sum takes its solid
 /// away, or it's a sheet that's drawn from both sides.
 pub(super) fn solids_volume(vertices: &[[f64; 3]], triangles: &[BrepTriangle]) -> Option<f64> {
+    solids_volume_up_to(MAX_FACES_LOOKED_BEHIND, vertices, triangles)
+}
+
+/// [`solids_volume`], but None for touching solids of more than `most` triangles.
+pub(super) fn solids_volume_up_to(
+    most: usize,
+    vertices: &[[f64; 3]],
+    triangles: &[BrepTriangle],
+) -> Option<f64> {
     closed_mesh(vertices, triangles)
         .filter(|mesh| {
             let outward = mesh.signed_volume.signum();
             mesh.simple
-                || !mesh.triangle_twice && solid_behind_each_face(vertices, triangles, outward)
+                || !mesh.triangle_twice
+                    && triangles.len() <= most
+                    && solid_behind_each_face(vertices, triangles, outward)
         })
         .map(|mesh| mesh.signed_volume.abs())
 }
@@ -213,7 +224,7 @@ const BEHIND_FEET: f64 = 1e-4;
 
 /// The most triangles [`solid_behind_each_face`] looks behind, as its work
 /// grows with the square of their number.
-const MAX_FACES_LOOKED_BEHIND: usize = 5_000;
+pub(super) const MAX_FACES_LOOKED_BEHIND: usize = 5_000;
 
 /// Whether there's a solid right behind each of `triangles`: the surfaces go
 /// round a point there at least once, by the sum of the angles that all of them

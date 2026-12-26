@@ -6653,7 +6653,7 @@ mod tests {
             meshes
                 .diagnostics
                 .iter()
-                .any(|d| d.contains("stored normals do not follow the winding")),
+                .any(|d| d.contains("do not follow the winding")),
             "{:?}",
             meshes.diagnostics
         );
@@ -6749,7 +6749,7 @@ mod tests {
     }
 
     #[test]
-    fn faceted_topology8_off_binding_2_and_9_after_2022_stay_refused() {
+    fn faceted_topology8_off_binding_2_stays_refused_and_9_on_it_is_read() {
         let unbound = decode(&one_facet_mesh(
             "FacetedTopology8",
             0,
@@ -6764,20 +6764,13 @@ mod tests {
             "{:?}",
             unbound.diagnostics
         );
-        let later9 = decode(&one_facet_mesh(
+        // A class of another number is read where its normals prove it (RE-629).
+        let other = decode(&one_facet_mesh(
             "FacetedTopology9",
             2,
             serde_json::json!([[0.0, 0.0, 1.0]]),
         ));
-        assert!(later9.primitives.is_empty());
-        assert!(
-            later9
-                .diagnostics
-                .iter()
-                .any(|d| d.contains("unsupported faceted topology")),
-            "{:?}",
-            later9.diagnostics
-        );
+        assert_eq!(other.primitives.len(), 1, "{:?}", other.diagnostics);
     }
 
     // A generated graph of one `Geometry` holding one face on a one-patch

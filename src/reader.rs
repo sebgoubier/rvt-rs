@@ -403,6 +403,8 @@ pub struct RevitFile {
     left_out: BTreeMap<&'static str, Vec<crate::partition_element_records::LeftOutElement>>,
     /// Whether the recovery leaves the reinforcing bars out ([`Self::set_reinforcement_off`]).
     reinforcement_off: bool,
+    /// Whether the recovery reads the terrain surfaces ([`Self::set_terrain_surfaces`]).
+    terrain_surfaces: bool,
     /// The copy of an element's data each reader took a value from, by
     /// ElementId, noted where the reader chose it (#1360). `None` unless the
     /// export asked for the provenance table: the readers then note nothing.
@@ -670,6 +672,7 @@ impl RevitFile {
             mullion_host_error: None,
             left_out: BTreeMap::new(),
             reinforcement_off: false,
+            terrain_surfaces: false,
             value_sources: None,
         })
     }
@@ -859,6 +862,19 @@ impl RevitFile {
 
     pub(crate) fn reinforcement_off(&self) -> bool {
         self.reinforcement_off
+    }
+
+    /// Read the terrain surfaces drawn before toposolids, which the viewer draws and an
+    /// export leaves unread. A change drops the memoised production walk.
+    #[cfg(feature = "unstable-research")]
+    pub(crate) fn set_terrain_surfaces(&mut self, on: bool) {
+        if std::mem::replace(&mut self.terrain_surfaces, on) != on {
+            self.walk = None;
+        }
+    }
+
+    pub(crate) fn terrain_surfaces(&self) -> bool {
+        self.terrain_surfaces
     }
 
     /// Forget what an earlier production walk noted for its diagnostics: the
