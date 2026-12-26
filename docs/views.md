@@ -39,6 +39,13 @@ bounded space. A view's visual style is `View::display_style`
 Revit API's `DisplayStyle`, and the views named "(Hidden)" and "(Realistic)"
 hold 2 and 8. No value was compared with the API itself.
 
+A view's sun is `View::sun`, from the `SunAndShadowSettings` whose
+`m_ownerDBViewId` names the view: a still time, a one-day or multi-day study
+with its active frame, or a direction with no date. Times are the site's
+standard time, without daylight saving time: on Snowdon Towers and
+`rac_advanced` the stored sunrise and sunset of a day are centred on solar noon
+at the site's longitude.
+
 A sheet is a `DBViewDrafting` record with an `m_sheetNumber`: its number, name,
 date, drawn-by, checked-by, designed-by, approved-by and issue-date fields,
 whether it is scheduled, the ids of the viewports placed on it, the revisions

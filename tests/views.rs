@@ -13,7 +13,7 @@
 //! not a comparison with Revit. That's in `tests/viewports_against_api.rs`.
 
 use rvt::RevitFile;
-use rvt::research::views::{ViewCatalog, ViewKind};
+use rvt::research::views::{SunStudy, ViewCatalog, ViewKind};
 use std::path::PathBuf;
 
 fn office() -> Option<PathBuf> {
@@ -243,4 +243,29 @@ fn section_boxes_and_styles_of_autodesk_samples_are_read() {
             assert_eq!(view.display_style, Some(*style), "{name}: style of {id}");
         }
     }
+}
+
+/// "Fly into Building" has a still sun, a copy of the sample's own "Summer
+/// Solstice - Manchester NH, 3pm"; the default 3D view a direction only.
+#[test]
+fn suns_of_an_autodesk_sample_are_read() {
+    let Some(dir) = std::env::var_os("RVT_AUTODESK_VERSIONS_DIR").map(PathBuf::from) else {
+        eprintln!("skipping: RVT_AUTODESK_VERSIONS_DIR is not set");
+        return;
+    };
+    let mut file = RevitFile::open(dir.join("racadvanced-2018.rvt")).expect("open the sample");
+    let catalog = ViewCatalog::read(&mut file).expect("read views");
+    let sun = |id| catalog.view(id).and_then(|view| view.sun).expect("a sun");
+    let still = sun(249643);
+    assert_eq!(still.study, SunStudy::Still);
+    let t = still.start;
+    assert_eq!(
+        (t.year, t.month, t.day, t.hour, t.minute),
+        (2004, 6, 22, 15, 0)
+    );
+    let light = sun(168550);
+    assert_eq!(light.study, SunStudy::Lighting);
+    assert!(light.relative_to_view);
+    assert!((light.altitude.to_degrees() - 10.0).abs() < 1e-6);
+    assert!((light.azimuth.to_degrees() - 200.0).abs() < 1e-6);
 }

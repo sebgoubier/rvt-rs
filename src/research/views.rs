@@ -110,6 +110,70 @@ pub struct View {
     /// read, it's the Revit API's `DisplayStyle` number (2 hidden line,
     /// 4 shaded, 7 consistent colors, 8 realistic).
     pub display_style: Option<i64>,
+    /// The view's own `SunAndShadowSettings`, found by its `m_ownerDBViewId`.
+    pub sun: Option<Sun>,
+}
+
+/// A view's sun settings (`SunAndShadowSettings`), as stored.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Sun {
+    pub study: SunStudy,
+    /// `m_startDateTime`: the time shown by a still, the first frame of a study.
+    pub start: SunTime,
+    /// `m_activeFrame`, from 1.
+    pub frame: f64,
+    /// `m_eSunStudyTimeInterval`, the step between frames: 0 to 2 are 15, 30
+    /// and 45 minutes, 3 an hour, 4 a day, 5 a week, 6 a month.
+    pub interval: i64,
+    /// `m_dAzimuth`, radians clockwise from north, or from the direction of
+    /// view when `relative_to_view`. Only `SunStudy::Lighting` uses it.
+    pub azimuth: f64,
+    /// `m_dAltitude`, radians above the ground, with `azimuth`.
+    pub altitude: f64,
+    /// `m_bRelativeToView`.
+    pub relative_to_view: bool,
+}
+
+/// `SunAndShadowSettings.m_type`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SunStudy {
+    /// One date and time.
+    Still,
+    OneDay,
+    MultiDay,
+    /// A direction, with no date.
+    Lighting,
+}
+
+/// A date and time packed in 32 bits: year, month (4 bits, from 1), day (5),
+/// hour (5) and minute (6). It's the site's standard time, daylight saving
+/// time left out: the stored sunrises and sunsets are centred on solar noon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SunTime {
+    pub year: u32,
+    pub month: u32,
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+}
+
+impl SunTime {
+    fn unpack(value: i64) -> Option<Self> {
+        let bits = u32::try_from(value).ok()?;
+        let time = Self {
+            year: bits >> 20,
+            month: bits >> 16 & 15,
+            day: bits >> 11 & 31,
+            hour: bits >> 6 & 31,
+            minute: bits & 63,
+        };
+        ((1..=12).contains(&time.month)
+            && (1..=31).contains(&time.day)
+            && time.hour < 24
+            && time.minute < 60)
+            .then_some(time)
+    }
 }
 
 /// A view plane's origin and axes.
@@ -379,6 +443,7 @@ pub fn read(file: &mut RevitFile) -> Result<ViewCatalog> {
                         | "Viewer3d"
                         | "Section"
                         | "InteriorElevArrow"
+                        | "SunAndShadowSettings"
                 )
         })
         .collect::<BTreeSet<_>>();
@@ -397,6 +462,7 @@ pub fn read(file: &mut RevitFile) -> Result<ViewCatalog> {
     let mut annotation_crops: BTreeMap<u64, AnnotationCrop> = BTreeMap::new();
     let mut section_boxes: BTreeMap<u64, SectionBox> = BTreeMap::new();
     let mut display_styles: BTreeMap<u64, i64> = BTreeMap::new();
+    let mut suns: BTreeMap<u64, Sun> = BTreeMap::new();
     native_document::extract_graphs(file, &options, |record| {
         let Some(graph) = record.graph.as_ref() else {
             return Ok(());
@@ -405,6 +471,13 @@ pub fn read(file: &mut RevitFile) -> Result<ViewCatalog> {
             return Ok(());
         };
         if let Some(class) = record.class_name {
+            if class == "SunAndShadowSettings" {
+                let fields = root.fields.to_json();
+                if let (Some(view), Some(sun)) = (id_of(&fields, "m_ownerDBViewId"), sun(&fields)) {
+                    suns.insert(view, sun);
+                }
+                return Ok(());
+            }
             if class.starts_with("DBView") {
                 let values = sheet_parameters(graph);
                 if !values.is_empty() {
@@ -458,6 +531,7 @@ pub fn read(file: &mut RevitFile) -> Result<ViewCatalog> {
             _ if is_view_class(class) => {
                 if let Some(mut view) = view(*id, class, fields, &viewers, &annotation_crops) {
                     view.display_style = display_styles.get(id).copied();
+                    view.sun = suns.get(id).copied();
                     if let Some(viewer) = view.viewer.as_mut() {
                         viewer.section_box = id_of(fields, "m_viewerId")
                             .and_then(|viewer_id| section_boxes.get(&viewer_id))
@@ -572,6 +646,7 @@ fn view(
         is_template: fields.get("m_isTemplate").and_then(Value::as_bool),
         sheet_number,
         display_style: None,
+        sun: None,
     })
 }
 
@@ -640,6 +715,25 @@ fn sheet_parameters(
         }
     }
     out
+}
+
+/// A `SunAndShadowSettings` record's fields.
+fn sun(fields: &Value) -> Option<Sun> {
+    Some(Sun {
+        study: match fields.get("m_type")?.as_i64()? {
+            0 => SunStudy::Still,
+            1 => SunStudy::OneDay,
+            2 => SunStudy::MultiDay,
+            3 => SunStudy::Lighting,
+            _ => return None,
+        },
+        start: SunTime::unpack(fields.get("m_startDateTime")?.as_i64()?)?,
+        frame: fields.get("m_activeFrame")?.as_f64()?,
+        interval: fields.get("m_eSunStudyTimeInterval")?.as_i64()?,
+        azimuth: fields.get("m_dAzimuth")?.as_f64()?,
+        altitude: fields.get("m_dAltitude")?.as_f64()?,
+        relative_to_view: fields.get("m_bRelativeToView")?.as_bool()?,
+    })
 }
 
 /// The visual style a view's graph stores.
