@@ -116,6 +116,7 @@ mod nested_parts;
 mod opening_solids;
 mod opening_voids;
 pub mod pbr;
+mod project_names;
 mod ramp_flights;
 mod reinforcing_bars;
 mod repeated_meshes;
@@ -125,8 +126,10 @@ pub mod saved_meshes;
 pub mod scene_graph;
 pub mod schedule_csv;
 pub mod share;
+mod shared_corners;
 pub mod sheet;
 pub mod site_footprints;
+mod site_ground;
 pub mod standard_property_sets;
 pub mod step_writer;
 mod storey_properties;
@@ -1170,6 +1173,14 @@ pub struct ExportedModelDiagnostics {
     /// recoverable from this. Empty where the export folds none.
     #[serde(default)]
     pub body_pieces_folded: std::collections::BTreeMap<String, usize>,
+    /// The surfaces of the ground that are written in the body of the `IfcSite` (RE-643). They
+    /// aren't elements of the file, so they're in none of the counts of those.
+    #[serde(default)]
+    pub site_surfaces: usize,
+    /// Those of [`Self::site_surfaces`] whose saved mesh couldn't be read. The site is without
+    /// them.
+    #[serde(default)]
+    pub site_surfaces_without_body: usize,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -4116,7 +4127,19 @@ fn apply_record_level_reference_storeys(
     if level_storey_bind.is_empty() {
         return;
     }
-    for entity in entities.iter_mut() {
+    let in_site: std::collections::HashSet<usize> = entities
+        .iter()
+        .find_map(|entity| match entity {
+            entities::IfcEntity::SiteGround { surfaces, .. } => Some(surfaces.iter().copied()),
+            _ => None,
+        })
+        .into_iter()
+        .flatten()
+        .collect();
+    for (entity_index, entity) in entities.iter_mut().enumerate() {
+        if in_site.contains(&entity_index) {
+            continue;
+        }
         let Some(level_id) = record_level_element_id(entity) else {
             continue;
         };
@@ -5442,12 +5465,19 @@ pub(crate) fn build_export_diagnostics_and_decisions(
             })
             .flatten()
             .collect();
+        let placements = step_writer::placements(model);
         let mut storey_binds = StoreyBindCounts::default();
         for (index, entity) in model.entities.iter().enumerate() {
             let entities::IfcEntity::BuildingElement { storey_index, .. } = entity else {
                 continue;
             };
-            if parts.contains(&index) {
+            if parts.contains(&index)
+                || placements
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|placement| !placement.is_element())
+            {
                 continue;
             }
             match (storey_index, storey_bind_source(entity)) {
@@ -5927,6 +5957,7 @@ fn exported_model_diagnostics(model: &IfcModel) -> ExportedModelDiagnostics {
     let mut space_kinds = std::collections::BTreeMap::<String, usize>::new();
     let mut spaces_without_kind = 0usize;
     let mut body_pieces_folded = std::collections::BTreeMap::<String, usize>::new();
+    let site_surfaces = site_ground::surfaces(model);
     // Where the writer puts each element: an element is bound to a storey when
     // the export contains it in one, through its space, its whole or its host
     // as well as directly.
@@ -5948,6 +5979,9 @@ fn exported_model_diagnostics(model: &IfcModel) -> ExportedModelDiagnostics {
             // elements the IFC holds.
             if matches!(placements[index], Some(step_writer::Placement::Folded)) {
                 *body_pieces_folded.entry(ifc_type.clone()).or_insert(0) += 1;
+                continue;
+            }
+            if matches!(placements[index], Some(step_writer::Placement::InSite)) {
                 continue;
             }
             // An opening (RE-84) is listed by type but is not a building
@@ -6087,11 +6121,20 @@ fn exported_model_diagnostics(model: &IfcModel) -> ExportedModelDiagnostics {
 
     const MATERIAL_NAME_SAMPLE_CAP: usize = 12;
     ExportedModelDiagnostics {
-        // What was taken out after the model was built keeps its place, and isn't written.
+        // What was taken out after the model was built keeps its place, and isn't written. And
+        // some say a thing of others alone.
         total_entities: model
             .entities
             .iter()
-            .filter(|entity| !matches!(entity, entities::IfcEntity::LeftOut { .. }))
+            .filter(|entity| {
+                !matches!(
+                    entity,
+                    entities::IfcEntity::LeftOut { .. }
+                        | entities::IfcEntity::WallAxes { .. }
+                        | entities::IfcEntity::SiteGround { .. }
+                        | entities::IfcEntity::ProjectInformation { .. }
+                )
+            })
             .count(),
         building_elements,
         building_elements_with_geometry,
@@ -6145,6 +6188,11 @@ fn exported_model_diagnostics(model: &IfcModel) -> ExportedModelDiagnostics {
         wall_profile_height_checks: model.wall_profile_height_checks.clone(),
         port_joins_left_out: model.port_joins_left_out.clone(),
         body_pieces_folded,
+        site_surfaces: site_surfaces.len(),
+        site_surfaces_without_body: site_surfaces
+            .iter()
+            .filter(|index| site_ground::mesh(model, **index).is_none())
+            .count(),
     }
 }
 
@@ -6297,8 +6345,9 @@ fn geometry_gap_skipped_items(
         };
         // #1424: a piece folded into another element's body is no element of
         // the IFC and clones its owner's properties and storey: a gap it
-        // shares with its owner is one gap.
-        if matches!(placements[index], Some(step_writer::Placement::Folded)) {
+        // shares with its owner is one gap. Nor is a surface of the ground in the
+        // `IfcSite` one (RE-643).
+        if placements[index].is_some_and(|placement| !placement.is_element()) {
             continue;
         }
         let id = element_tag(type_guid);
@@ -6377,7 +6426,7 @@ pub(crate) fn model_decisions(model: &IfcModel) -> Vec<export_decisions::ExportD
         else {
             continue;
         };
-        if matches!(placements[index], Some(step_writer::Placement::Folded)) {
+        if placements[index].is_some_and(|placement| !placement.is_element()) {
             continue;
         }
         if ifc_type == "IFCOPENINGELEMENT" {
@@ -6832,10 +6881,7 @@ fn pset_property_value_count(model: &IfcModel) -> usize {
         matches!(
             model.entities.get(index),
             Some(entities::IfcEntity::BuildingElement { .. })
-        ) && !matches!(
-            placements.get(index),
-            Some(Some(step_writer::Placement::Folded))
-        )
+        ) && !matches!(placements.get(index), Some(Some(placement)) if !placement.is_element())
     };
     let elements: usize = model
         .entities
@@ -6925,16 +6971,26 @@ fn pset_property_value_count(model: &IfcModel) -> usize {
         })
         .map(|set| values(&set))
         .sum();
+    let information = project_names::texts(model);
     let building = if model.building_storeys.is_empty() {
         0
     } else {
         values(&entities::PropertySet::building_set(
             model.building_storeys.len(),
-        )) - usize::from(!step_writer::every_storey_holds_an_element(model))
+        )) + usize::from(information.is_some())
+            - usize::from(!step_writer::every_storey_holds_an_element(model))
     };
+    // RE-643, RE-658: the site's `Reference`.
+    let site = usize::from(
+        information.is_some()
+            || site_ground::site_name(model)
+                .and_then(site_ground::what_it_is)
+                .is_some(),
+    );
     elements
         + storeys
         + building
+        + site
         + openings
         + wall_cuts
         + wall_profiles

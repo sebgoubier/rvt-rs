@@ -880,7 +880,8 @@ impl Schedule {
 /// Build a tabular schedule of every `BuildingElement` in `model` that the
 /// IFC export writes, each on the storey it puts it in. Non-BuildingElement
 /// entities are skipped, and so is a piece the export folds into the body of
-/// another element ([`Placement::Folded`]). A row's storey is [`storey_of`]
+/// another element ([`Placement::Folded`]). So is a surface of the ground in the
+/// body of the `IfcSite` ([`Placement::InSite`]). A row's storey is [`storey_of`]
 /// over [`placements`]: the storey the element is contained in, that of its
 /// space or its whole, or that of the host an opening cuts; empty where the
 /// export contains it in the building only. Rows are ordered by
@@ -902,7 +903,7 @@ pub fn build_schedule(model: &IfcModel) -> Schedule {
             ..
         } = ent
         {
-            if is_folded(&placed, idx) {
+            if matches!(placed.get(idx), Some(Some(placement)) if !placement.is_element()) {
                 continue;
             }
             let (storey, elev) = storey_of(&placed, idx)
@@ -1015,10 +1016,14 @@ fn collect_types(node: &SceneNode, out: &mut std::collections::BTreeSet<String>)
 // Tracker: VW1-05.
 pub fn build_scene_graph(model: &IfcModel) -> SceneNode {
     // Root project node.
-    let project_name = model
-        .project_name
-        .clone()
-        .unwrap_or_else(|| "Project".into());
+    let named = super::project_names::texts(model).and_then(|own| {
+        let mut texts = [own.name, own.number].into_iter();
+        texts.find(|text| !text.is_empty())
+    });
+    let project_name = named
+        .or(model.project_name.as_deref())
+        .unwrap_or("Project")
+        .to_string();
 
     // Map: storey_index -> Vec<entity_index>, plus a bucket for
     // "unassigned" entities.

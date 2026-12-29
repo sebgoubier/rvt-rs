@@ -782,6 +782,7 @@ pub fn type_objects(model: &IfcModel) -> TypeObjects {
             group.userdefined_from_notdefined = true;
         }
     }
+    groups.extend(types_of_untyped_ground(model));
     let mut rooms: Vec<TypeObject> = Vec::new();
     for (entity_idx, entity) in model.entities.iter().enumerate() {
         let IfcEntity::BuildingElement {
@@ -828,6 +829,60 @@ pub fn type_objects(model: &IfcModel) -> TypeObjects {
         });
     }
     TypeObjects { groups, rooms }
+}
+
+/// The type objects of the ground's parts, which have no type in Revit: the sub-divisions of a
+/// toposolid, and the surfaces of an older ground that are elements of their own. Revit's export
+/// gives each one its own, with the element's name and Tag and no property set (RE-643).
+fn types_of_untyped_ground(model: &IfcModel) -> Vec<TypeObject> {
+    let in_site: HashSet<usize> = super::site_ground::surfaces(model)
+        .iter()
+        .copied()
+        .collect();
+    let mut types = Vec::new();
+    for (index, entity) in model.entities.iter().enumerate() {
+        let super::entities::IfcEntity::BuildingElement {
+            ifc_type,
+            name,
+            type_guid: Some(tag),
+            predefined_type,
+            ..
+        } = entity
+        else {
+            continue;
+        };
+        // One without a type is named by what it is and its id. One with a type is named by its
+        // family and its type before that.
+        let untyped = name.split_once(':').is_some_and(|(_, id)| id == tag);
+        if ifc_type != "IFCGEOGRAPHICELEMENT" || !untyped || in_site.contains(&index) {
+            continue;
+        }
+        let (Some((entity, tail)), Ok(id)) = (
+            type_entity_for(ifc_type, predefined_type.as_deref()),
+            tag.parse::<u32>(),
+        ) else {
+            continue;
+        };
+        types.push(TypeObject {
+            entity,
+            name: name.clone(),
+            tag: tag.clone(),
+            property_sets: Vec::new(),
+            elements: vec![index],
+            type_id: id,
+            predefined: predefined_type
+                .as_deref()
+                .and_then(step_enum_token)
+                .unwrap_or_else(|| "NOTDEFINED".into()),
+            tail,
+            userdefined_from_notdefined: false,
+            global_id: model.global_ids.elements.get(&index).and_then(|own| {
+                crate::revit_global_ids::sub_element_global_id(own, super::INSTANCE_AS_TYPE)
+            }),
+            first_element: id,
+        });
+    }
+    types
 }
 
 /// The values of the `Pset_` sets the writer gives the type objects from
@@ -973,9 +1028,9 @@ struct StepWriter<'a> {
     /// ISO 10303-21's REAL cannot express: [`write_step_to`] refuses the
     /// model rather than write a file no IFC reader opens.
     non_finite: Option<usize>,
-    /// The point lists written so far, by two hashes of their text: elements that have one mesh
-    /// in different materials share its points.
-    point_lists: HashMap<[u64; 2], usize>,
+    /// What is written once for all that need it, by [`text_key`]: properties, directions, and
+    /// the point lists of meshes, which elements that have one mesh in different materials share.
+    shared: HashMap<[u64; 2], usize>,
 }
 
 /// A writer [`write_step_to`] streams to, the bytes it took and its first
@@ -1162,7 +1217,7 @@ impl StepWriter<'_> {
             timestamp,
             space_materials: false,
             non_finite: None,
-            point_lists: HashMap::new(),
+            shared: HashMap::new(),
         }
     }
 
@@ -1189,6 +1244,20 @@ impl StepWriter<'_> {
         if self.out.len() >= SPILL_BYTES {
             self.spill();
         }
+    }
+
+    /// `body` as an entity, or the number of the same one where that is written already. For
+    /// what says the same wherever it's used: a direction, or a property, which many sets
+    /// hold with one value. Revit's export writes such a property once, too.
+    fn emit_shared(&mut self, body: &str) -> usize {
+        let key = text_key(body);
+        if let Some(&written) = self.shared.get(&key) {
+            return written;
+        }
+        let id = self.id();
+        self.emit_entity(id, body);
+        self.shared.insert(key, id);
+        id
     }
 
     /// Hand the text held so far to the sink, if there is one; after the
@@ -1222,7 +1291,6 @@ impl StepWriter<'_> {
         }
         let mut prop_ids: Vec<usize> = Vec::with_capacity(pset.properties.len());
         for prop in &pset.properties {
-            let p_id = self.id();
             let name_esc = escape(&prop.name);
             let value_step = prop.value.to_step();
             let entity = match prop.value {
@@ -1230,8 +1298,12 @@ impl StepWriter<'_> {
                 super::entities::PropertyValue::Enumerated(_) => "IFCPROPERTYENUMERATEDVALUE",
                 _ => "IFCPROPERTYSINGLEVALUE",
             };
-            self.emit_entity(p_id, format!("{entity}('{name_esc}',$,{value_step},$)"));
-            prop_ids.push(p_id);
+            let property = format!("{entity}('{name_esc}',$,{value_step},$)");
+            let property = self.emit_shared(&property);
+            // `HasProperties` is a SET.
+            if !prop_ids.contains(&property) {
+                prop_ids.push(property);
+            }
         }
         let refs = prop_ids
             .iter()
@@ -1821,6 +1893,30 @@ impl StepWriter<'_> {
         style: Option<&BodyStyle>,
         surface_styles: &[Option<usize>],
     ) -> usize {
+        let (solid_ids, rep_type) =
+            self.emit_body_items(shape, solid_position, z_axis, style, surface_styles);
+        let items = solid_ids
+            .iter()
+            .map(|id| format!("#{id}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let body = self.id();
+        self.emit_entity(
+            body,
+            format!("IFCSHAPEREPRESENTATION(#{geom_ctx},'Body','{rep_type}',({items}))"),
+        );
+        body
+    }
+
+    /// The items of a body, each in its surface style, and the type of a representation of them.
+    fn emit_body_items(
+        &mut self,
+        shape: &SolidShape,
+        solid_position: usize,
+        z_axis: usize,
+        style: Option<&BodyStyle>,
+        surface_styles: &[Option<usize>],
+    ) -> (Vec<usize>, &'static str) {
         let surface_style = |material: Option<usize>| *surface_styles.get(material?)?;
         let parts = match (shape, style) {
             (
@@ -1834,13 +1930,13 @@ impl StepWriter<'_> {
                 .map(|parts| (vertices_feet, triangles, parts)),
             _ => None,
         };
-        let (solid_ids, rep_type) = if let Some((vertices_feet, triangles, parts)) = parts {
+        if let Some((vertices_feet, triangles, parts)) = parts {
             // One list of points for all the parts, and a face set for each material.
-            let points = self.emit_point_list(vertices_feet);
+            let (points, corners) = self.emit_point_list(vertices_feet);
             let mut sets = Vec::with_capacity(parts.len());
             for (material, places) in parts {
                 let part = places.iter().filter_map(|&place| triangles.get(place));
-                let set = self.emit_faces(points, vertices_feet.len(), part, "$");
+                let set = self.emit_faces(points, &corners, part, "$");
                 self.emit_styled_item(set, surface_style(material));
                 sets.push(set);
             }
@@ -1852,18 +1948,7 @@ impl StepWriter<'_> {
                 self.emit_styled_item(id, surface_style);
             }
             (ids, kind)
-        };
-        let items = solid_ids
-            .iter()
-            .map(|id| format!("#{id}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let body = self.id();
-        self.emit_entity(
-            body,
-            format!("IFCSHAPEREPRESENTATION(#{geom_ctx},'Body','{rep_type}',({items}))"),
-        );
-        body
+        }
     }
 
     /// The `Body` representation of a body in its `layers`, each solid of `solids` in the
@@ -1937,8 +2022,8 @@ impl StepWriter<'_> {
         triangles: &[super::entities::BrepTriangle],
         closed: &str,
     ) -> usize {
-        let points = self.emit_point_list(vertices_feet);
-        self.emit_faces(points, vertices_feet.len(), triangles.iter(), closed)
+        let (points, corners) = self.emit_point_list(vertices_feet);
+        self.emit_faces(points, &corners, triangles.iter(), closed)
     }
 
     /// Append the `IfcCartesianPointList3D` numbered `list_id` of `points_feet`, from after its
@@ -1965,62 +2050,94 @@ impl StepWriter<'_> {
         self.out.push_str("));\n");
     }
 
-    /// The corners of a mesh as an `IfcCartesianPointList3D`: the one that's written already,
-    /// where another mesh has the same.
-    fn emit_point_list(&mut self, vertices_feet: &[[f64; 3]]) -> usize {
+    /// The places of a mesh's corners as an `IfcCartesianPointList3D`, and which of them each
+    /// corner is at. The list is one that's written already, where another mesh has the same.
+    fn emit_point_list(&mut self, vertices_feet: &[[f64; 3]]) -> (usize, Vec<u32>) {
+        // Key to the last digit that's written without saturating huge finite coordinates onto
+        // non-finite ones, so `self.non_finite` in `push_points` is never bypassed.
+        #[derive(PartialEq, Eq, Hash)]
+        enum Coord {
+            Scaled(i64),
+            Bits(u64),
+            NonFinite,
+        }
+        let millionth = |feet: f64| {
+            if !feet.is_finite() {
+                return Coord::NonFinite;
+            }
+            if feet.abs() < 1e12 {
+                Coord::Scaled((feet * 0.3048 * 1_000_000.0).round() as i64)
+            } else {
+                Coord::Bits((feet + 0.0).to_bits())
+            }
+        };
+        let places =
+            super::shared_corners::places(vertices_feet.iter().map(|point| point.map(millionth)));
+        let first = places.first.iter();
+        let points_feet: Vec<[f64; 3]> = first.map(|&corner| vertices_feet[corner]).collect();
+        let list = self.emit_places(&points_feet);
+        (list, places.of_corner)
+    }
+
+    /// `points_feet` as an `IfcCartesianPointList3D`, or the number of the same one.
+    fn emit_places(&mut self, points_feet: &[[f64; 3]]) -> usize {
         let start = self.out.len();
         let list_id = self.id();
         let _ = write!(self.out, "#{list_id}=");
         let points = self.out.len();
-        self.push_points(list_id, vertices_feet);
+        self.push_points(list_id, points_feet);
         let text = &self.out[points..];
-        let hashes = [0_u8, 1].map(|seed| {
-            let mut hasher = DefaultHasher::new();
-            (seed, text).hash(&mut hasher);
-            hasher.finish()
-        });
-        if let Some(&written) = self.point_lists.get(&hashes) {
+        let key = text_key(text);
+        if let Some(&written) = self.shared.get(&key) {
             self.out.truncate(start);
             self.next_id = list_id;
             return written;
         }
-        self.point_lists.insert(hashes, list_id);
+        self.shared.insert(key, list_id);
         if self.out.len() >= SPILL_BYTES {
             self.spill();
         }
         list_id
     }
 
-    /// `triangles` as an `IfcTriangulatedFaceSet` on the point list `list_id` of `count` points.
+    /// `triangles` as an `IfcTriangulatedFaceSet` on the point list `list_id`, where `corners` says
+    /// which point each corner of the mesh is.
     fn emit_faces<'t>(
         &mut self,
         list_id: usize,
-        count: usize,
+        corners: &[u32],
         triangles: impl Iterator<Item = &'t super::entities::BrepTriangle>,
         closed: &str,
     ) -> usize {
-        // `CoordIndex` is 1-based; triangles pointing outside the
-        // list are left out rather than written dangling.
+        // A triangle pointing outside the mesh is left out rather than written dangling. So is
+        // one with two corners at one place, which has no area, unless there is no other.
+        let drawn: Vec<[u32; 3]> = triangles
+            .filter_map(|t| {
+                let [a, b, c] = [t.0, t.1, t.2].map(|corner| corners.get(corner as usize).copied());
+                Some([a?, b?, c?])
+            })
+            .collect();
+        let has_area = |[a, b, c]: &[u32; 3]| a != b && b != c && c != a;
+        let none_has = !drawn.iter().any(has_area);
+        // `CoordIndex` is 1-based.
         let set_id = self.id();
         let _ = write!(
             self.out,
             "#{set_id}=IFCTRIANGULATEDFACESET(#{list_id},$,{closed},("
         );
         let mut first = true;
-        for t in triangles {
-            if (t.0 as usize) < count && (t.1 as usize) < count && (t.2 as usize) < count {
-                if !first {
-                    self.out.push(',');
-                }
-                first = false;
-                self.out.push('(');
-                push_u32(&mut self.out, t.0 + 1);
+        for [a, b, c] in drawn.iter().filter(|t| none_has || has_area(t)) {
+            if !first {
                 self.out.push(',');
-                push_u32(&mut self.out, t.1 + 1);
-                self.out.push(',');
-                push_u32(&mut self.out, t.2 + 1);
-                self.out.push(')');
             }
+            first = false;
+            self.out.push('(');
+            push_u32(&mut self.out, a + 1);
+            self.out.push(',');
+            push_u32(&mut self.out, b + 1);
+            self.out.push(',');
+            push_u32(&mut self.out, c + 1);
+            self.out.push(')');
         }
         self.out.push_str("),$);\n");
         if self.out.len() >= SPILL_BYTES {
@@ -2063,8 +2180,7 @@ impl StepWriter<'_> {
                 // emit_profile_def then wrap in IFCEXTRUDEDAREASOLID.
                 let profile_origin = self.id();
                 self.emit_entity(profile_origin, "IFCCARTESIANPOINT((0.,0.))");
-                let profile_x_axis = self.id();
-                self.emit_entity(profile_x_axis, "IFCDIRECTION((1.,0.))");
+                let profile_x_axis = self.emit_shared("IFCDIRECTION((1.,0.))");
                 let profile_placement = self.id();
                 self.emit_entity(
                     profile_placement,
@@ -2118,8 +2234,7 @@ impl StepWriter<'_> {
                 // only reads profile_override / width_feet / depth_feet.
                 let profile_origin = self.id();
                 self.emit_entity(profile_origin, "IFCCARTESIANPOINT((0.,0.))");
-                let profile_x_axis = self.id();
-                self.emit_entity(profile_x_axis, "IFCDIRECTION((1.,0.))");
+                let profile_x_axis = self.emit_shared("IFCDIRECTION((1.,0.))");
                 let profile_placement = self.id();
                 self.emit_entity(
                     profile_placement,
@@ -2196,8 +2311,7 @@ impl StepWriter<'_> {
                 );
                 let local_origin = self.id();
                 self.emit_entity(local_origin, "IFCCARTESIANPOINT((0.,0.,0.))");
-                let local_axis = self.id();
-                self.emit_entity(local_axis, "IFCDIRECTION((0.,1.,0.))");
+                let local_axis = self.emit_shared("IFCDIRECTION((0.,1.,0.))");
                 let axis = self.id();
                 self.emit_entity(
                     axis,
@@ -2402,8 +2516,7 @@ impl StepWriter<'_> {
                 // profile_override).
                 let profile_origin = self.id();
                 self.emit_entity(profile_origin, "IFCCARTESIANPOINT((0.,0.))");
-                let profile_x_axis = self.id();
-                self.emit_entity(profile_x_axis, "IFCDIRECTION((1.,0.))");
+                let profile_x_axis = self.emit_shared("IFCDIRECTION((1.,0.))");
                 let profile_placement = self.id();
                 self.emit_entity(
                     profile_placement,
@@ -2473,8 +2586,7 @@ impl StepWriter<'_> {
                 // profile's plane is stated rather than implied.
                 let profile_origin = self.id();
                 self.emit_entity(profile_origin, "IFCCARTESIANPOINT((0.,0.))");
-                let profile_x_axis = self.id();
-                self.emit_entity(profile_x_axis, "IFCDIRECTION((1.,0.))");
+                let profile_x_axis = self.emit_shared("IFCDIRECTION((1.,0.))");
                 let profile_placement = self.id();
                 self.emit_entity(
                     profile_placement,
@@ -2680,8 +2792,13 @@ impl StepWriter<'_> {
         // this writer's bodies include IfcBooleanResult, so the file names
         // Design Transfer View, as Revit's own IFC4 export of that view does.
         self.emit_line("FILE_DESCRIPTION(('ViewDefinition [DesignTransferView_V1.0]'),'2;1');");
+        // The system that the data comes from: the release that saved the file.
+        let origin = match model.global_ids.revit_version {
+            Some(release) => format!("Revit {release}, read by rvt-rs"),
+            None => "rvt-rs STEP writer".to_string(),
+        };
         self.emit_line(format!(
-            "FILE_NAME('{project}.ifc','{}',('rvt-rs'),('DrunkOnJava/rvt-rs'),'rvt-rs {version}','rvt-rs STEP writer','');",
+            "FILE_NAME('{project}.ifc','{}',('rvt-rs'),('DrunkOnJava/rvt-rs'),'rvt-rs {version}','{origin}','');",
             iso_timestamp_from(self.timestamp),
             version = env!("CARGO_PKG_VERSION"),
         ));
@@ -2747,10 +2864,8 @@ impl StepWriter<'_> {
         // IfcDirection + IfcCartesianPoint (origin, X, Z axes).
         let origin = self.id();
         self.emit_entity(origin, "IFCCARTESIANPOINT((0.,0.,0.))");
-        let z_axis = self.id();
-        self.emit_entity(z_axis, "IFCDIRECTION((0.,0.,1.))");
-        let x_axis = self.id();
-        self.emit_entity(x_axis, "IFCDIRECTION((1.,0.,0.))");
+        let z_axis = self.emit_shared("IFCDIRECTION((0.,0.,1.))");
+        let x_axis = self.emit_shared("IFCDIRECTION((1.,0.,0.))");
         let axis_placement = self.id();
         self.emit_entity(
             axis_placement,
@@ -2761,8 +2876,7 @@ impl StepWriter<'_> {
         // it the context stays as it was, byte for byte.
         let true_north = match model.site_reference {
             Some(_) => {
-                let north = self.id();
-                self.emit_entity(north, "IFCDIRECTION((0.,1.))");
+                let north = self.emit_shared("IFCDIRECTION((0.,1.))");
                 format!("#{north}")
             }
             None => "$".to_string(),
@@ -2789,8 +2903,23 @@ impl StepWriter<'_> {
         }
 
         // Root project.
-        let project_name = escape(model.project_name.as_deref().unwrap_or("Untitled"));
-        let project_desc = escape(model.description.as_deref().unwrap_or("Exported by rvt-rs"));
+        let information = super::project_names::texts(model);
+        let text = |text: &str| format!("'{}'", escape(text));
+        let project_texts = match &information {
+            Some(own) => format!(
+                "{},$,$,{},{}",
+                text(own.number),
+                text(own.name),
+                text(own.status)
+            ),
+            None => format!(
+                "{},{},$,$,$",
+                text(model.project_name.as_deref().unwrap_or("Untitled")),
+                quoted_or_dollar(&escape(
+                    model.description.as_deref().unwrap_or("Exported by rvt-rs")
+                )),
+            ),
+        };
         let project_gid = model
             .global_ids
             .project
@@ -2800,10 +2929,7 @@ impl StepWriter<'_> {
         self.emit_entity(
             project_id,
             format!(
-                "IFCPROJECT('{}',#{owner_hist},'{}',{},$,$,$,(#{geom_ctx}),#{unit_assignment})",
-                project_gid,
-                project_name,
-                quoted_or_dollar(&project_desc),
+                "IFCPROJECT('{project_gid}',#{owner_hist},{project_texts},(#{geom_ctx}),#{unit_assignment})"
             ),
         );
 
@@ -2852,6 +2978,16 @@ impl StepWriter<'_> {
             .clone()
             .unwrap_or_else(|| gid(&["site"]));
         let site_id = self.id();
+        // RE-643: the ground, where the project has one from before toposolids, is the site's
+        // body. The items are written with the elements' bodies, below.
+        let ground: Vec<(usize, SolidShape)> = super::site_ground::surfaces(model)
+            .iter()
+            .filter_map(|&index| Some((index, super::site_ground::mesh(model, index)?)))
+            .collect();
+        let site_shape = (!ground.is_empty()).then(|| self.id());
+        let site_shape_ref = site_shape.map_or_else(|| "$".to_string(), |id| format!("#{id}"));
+        let site_name = super::site_ground::site_name(model);
+        let site_name_quoted = text(site_name.unwrap_or("Default"));
         let (latitude, longitude) = model.site_reference.map_or_else(
             || ("$".to_string(), "$".to_string()),
             |site| {
@@ -2862,7 +2998,7 @@ impl StepWriter<'_> {
         self.emit_entity(
             site_id,
             format!(
-                "IFCSITE('{}',#{owner_hist},'Default Site',$,$,#{site_placement},$,'Default Site',.ELEMENT.,{latitude},{longitude},$,$,$)",
+                "IFCSITE('{}',#{owner_hist},{site_name_quoted},$,$,#{site_placement},{site_shape_ref},$,.ELEMENT.,{latitude},{longitude},$,$,$)",
                 site_gid,
             ),
         );
@@ -2878,10 +3014,15 @@ impl StepWriter<'_> {
             .clone()
             .unwrap_or_else(|| gid(&["building"]));
         let building_id = self.id();
+        let building_name = text(
+            information
+                .as_ref()
+                .map_or("Default Building", |own| own.building),
+        );
         self.emit_entity(
             building_id,
             format!(
-                "IFCBUILDING('{}',#{owner_hist},'Default Building',$,$,#{building_placement},$,'Default Building',.ELEMENT.,$,$,$)",
+                "IFCBUILDING('{}',#{owner_hist},{building_name},$,$,#{building_placement},$,{building_name},.ELEMENT.,$,$,$)",
                 building_gid,
             ),
         );
@@ -3000,6 +3141,13 @@ impl StepWriter<'_> {
         }
         if !storeys.is_empty() {
             let mut set = PropertySet::building_set(storeys.len());
+            if let Some(own) = &information {
+                let reference = super::entities::Property {
+                    name: "Reference".into(),
+                    value: super::entities::PropertyValue::Identifier(own.reference.into()),
+                };
+                set.properties.insert(0, reference);
+            }
             // RE-263: the storey count only where Revit's two rules for it
             // agree (the maintainer, 2026-10-29).
             if !every_storey_holds_an_element(model) {
@@ -3013,6 +3161,19 @@ impl StepWriter<'_> {
                 &set,
                 &stable_guid(&building_gid, &["property-set", &key]),
                 &stable_guid(&building_gid, &["defines-by-properties", &key]),
+            );
+        }
+
+        let named_after = site_name.and_then(super::site_ground::what_it_is);
+        if let Some(what) = named_after.or(information.as_ref().map(|own| own.reference)) {
+            let set = PropertySet::site_set(what);
+            let key = ["site", set.name.as_str()].join("\u{1f}");
+            self.emit_property_set(
+                owner_hist,
+                site_id,
+                &set,
+                &stable_guid(&site_gid, &["property-set", &key]),
+                &stable_guid(&site_gid, &["defines-by-properties", &key]),
             );
         }
 
@@ -3305,8 +3466,7 @@ impl StepWriter<'_> {
                     Some(def) => {
                         let origin = self.id();
                         self.emit_entity(origin, "IFCCARTESIANPOINT((0.,0.))");
-                        let x_axis = self.id();
-                        self.emit_entity(x_axis, "IFCDIRECTION((1.,0.))");
+                        let x_axis = self.emit_shared("IFCDIRECTION((1.,0.))");
                         let placement = self.id();
                         self.emit_entity(
                             placement,
@@ -3579,15 +3739,36 @@ impl StepWriter<'_> {
         // written as items of its body: where the element and the piece are
         // both plain extrusions, or neither has geometry. Any other piece is
         // written as an element of its own.
-        let (piece_bodies, folded_pieces) = fold_body_pieces(model);
+        let (piece_bodies, _) = fold_body_pieces(model);
         // A mesh that several elements have is written once, as a map of its own.
         let repeated_meshes = super::repeated_meshes::find(&model.entities, &body_styles);
         let layer_styles = super::body_styles::layers(model);
         let mut mesh_maps: HashMap<usize, usize> = HashMap::new();
         let mut unmoved: Option<usize> = None;
         let mut el_id_to_gid: HashMap<usize, &str> = HashMap::new();
+        if let Some(site_shape) = site_shape {
+            let mut items = Vec::new();
+            for (index, mesh) in &ground {
+                let style = body_styles.get(index);
+                let (faces, _) =
+                    self.emit_body_items(mesh, axis_placement, z_axis, style, &surface_styles);
+                items.extend(faces.iter().map(|id| format!("#{id}")));
+            }
+            let body = self.id();
+            self.emit_entity(
+                body,
+                format!(
+                    "IFCSHAPEREPRESENTATION(#{geom_ctx},'Body','SurfaceModel',({}))",
+                    items.join(",")
+                ),
+            );
+            self.emit_entity(
+                site_shape,
+                format!("IFCPRODUCTDEFINITIONSHAPE($,$,(#{body}))"),
+            );
+        }
         for (entity_idx, entity) in model.entities.iter().enumerate() {
-            if folded_pieces.contains(&entity_idx) {
+            if element_placements[entity_idx].is_some_and(|placement| !placement.is_element()) {
                 continue;
             }
             if let super::entities::IfcEntity::BuildingElement {
@@ -3839,8 +4020,7 @@ impl StepWriter<'_> {
                         profile_origin,
                         format!("IFCCARTESIANPOINT(({:.6},{:.6}))", cx * 0.3048, cy * 0.3048),
                     );
-                    let profile_x_axis = self.id();
-                    self.emit_entity(profile_x_axis, "IFCDIRECTION((1.,0.))");
+                    let profile_x_axis = self.emit_shared("IFCDIRECTION((1.,0.))");
                     let profile_placement = self.id();
                     self.emit_entity(
                         profile_placement,
@@ -3885,8 +4065,7 @@ impl StepWriter<'_> {
                     for piece in piece_bodies.get(&entity_idx).into_iter().flatten() {
                         let origin = self.id();
                         self.emit_entity(origin, "IFCCARTESIANPOINT((0.000000,0.000000))");
-                        let x_axis = self.id();
-                        self.emit_entity(x_axis, "IFCDIRECTION((1.,0.))");
+                        let x_axis = self.emit_shared("IFCDIRECTION((1.,0.))");
                         let placement = self.id();
                         self.emit_entity(
                             placement,
@@ -4043,7 +4222,7 @@ impl StepWriter<'_> {
                     }
                     Some(Placement::InBuilding) => unplaced_elements.push(el_id),
                     // A part reaches the structure through its whole.
-                    Some(Placement::PartOf(_) | Placement::Folded) | None => {}
+                    Some(Placement::PartOf(_) | Placement::Folded | Placement::InSite) | None => {}
                 }
                 entity_index_to_el_id[entity_idx] = Some(el_id);
                 entity_index_to_placement[entity_idx] = Some(placement_id);
@@ -4146,7 +4325,8 @@ impl StepWriter<'_> {
                     };
                 if !profile_set_applied && !layer_set_applied {
                     if let Some(m_idx) = material_index {
-                        if *m_idx < material_ids.len() {
+                        let only_colours = super::site_ground::is_surface(property_set.as_ref());
+                        if *m_idx < material_ids.len() && !only_colours {
                             element_material_pairs.push((el_id, *m_idx));
                         }
                     } else if let Some(&set) = constituent_set_of
@@ -4212,8 +4392,7 @@ impl StepWriter<'_> {
                                     cy * 0.3048
                                 ),
                             );
-                            let o_profile_x = self.id();
-                            self.emit_entity(o_profile_x, "IFCDIRECTION((1.,0.))");
+                            let o_profile_x = self.emit_shared("IFCDIRECTION((1.,0.))");
                             let o_profile_place = self.id();
                             self.emit_entity(
                                 o_profile_place,
@@ -4380,8 +4559,7 @@ impl StepWriter<'_> {
             };
             let profile_origin = self.id();
             self.emit_entity(profile_origin, "IFCCARTESIANPOINT((0.,0.))");
-            let profile_x_axis = self.id();
-            self.emit_entity(profile_x_axis, "IFCDIRECTION((1.,0.))");
+            let profile_x_axis = self.emit_shared("IFCDIRECTION((1.,0.))");
             let profile_placement = self.id();
             self.emit_entity(
                 profile_placement,
@@ -4558,8 +4736,7 @@ impl StepWriter<'_> {
             };
             let profile_origin = self.id();
             self.emit_entity(profile_origin, "IFCCARTESIANPOINT((0.,0.))");
-            let profile_x_axis = self.id();
-            self.emit_entity(profile_x_axis, "IFCDIRECTION((1.,0.))");
+            let profile_x_axis = self.emit_shared("IFCDIRECTION((1.,0.))");
             let profile_placement = self.id();
             self.emit_entity(
                 profile_placement,
@@ -4788,8 +4965,7 @@ impl StepWriter<'_> {
             } else {
                 let profile_origin = self.id();
                 self.emit_entity(profile_origin, "IFCCARTESIANPOINT((0.,0.))");
-                let profile_x_axis = self.id();
-                self.emit_entity(profile_x_axis, "IFCDIRECTION((1.,0.))");
+                let profile_x_axis = self.emit_shared("IFCDIRECTION((1.,0.))");
                 let profile_placement = self.id();
                 self.emit_entity(
                     profile_placement,
@@ -5843,13 +6019,17 @@ impl StepWriter<'_> {
             } else {
                 format!(",{tail}")
             };
+            // The type of a part of the ground has none.
+            let sets = match set_ids.is_empty() {
+                true => "$".to_string(),
+                false => format!("({})", set_ids.join(",")),
+            };
             let type_el_id = self.id();
             self.emit_entity(
                 type_el_id,
                 format!(
-                    "{entity_name}('{type_gid}',#{owner_hist},{},$,$,({}),$,{tag_text},{element_type}{tail})",
+                    "{entity_name}('{type_gid}',#{owner_hist},{},$,$,{sets},$,{tag_text},{element_type}{tail})",
                     quoted_or_dollar(&escape(name)),
-                    set_ids.join(","),
                 ),
             );
             let rel_id = self.id();
@@ -6147,6 +6327,15 @@ fn push_u32(out: &mut String, mut n: u32) {
     }
 }
 
+/// Two hashes of an entity's text, by which [`StepWriter::shared`] knows it again.
+fn text_key(text: &str) -> [u64; 2] {
+    [0_u8, 1].map(|seed| {
+        let mut hasher = DefaultHasher::new();
+        (seed, text).hash(&mut hasher);
+        hasher.finish()
+    })
+}
+
 /// Push `v` formatted as `{v:.6}` onto `out`, taking a fast integer path when
 /// `v` is finite, within ±100 km, and safely away from a halfway tie so `f64`
 /// scaling error cannot change the last digit; falls back to `write!("{v:.6}")`
@@ -6390,6 +6579,16 @@ pub enum Placement {
     /// Contained in the building, or, for a space, aggregated under it: no
     /// storey reached it.
     InBuilding,
+    /// Not written as an element: a surface of the ground, which is part of the body of the
+    /// `IfcSite` (RE-643).
+    InSite,
+}
+
+impl Placement {
+    /// Whether the file has an element of its own for it.
+    pub fn is_element(self) -> bool {
+        !matches!(self, Self::Folded | Self::InSite)
+    }
 }
 
 /// Where [`write_step`] puts each entity of `model` in the spatial structure,
@@ -6400,6 +6599,10 @@ pub fn placements(model: &IfcModel) -> Vec<Option<Placement>> {
     let (_, folded) = fold_body_pieces(model);
     let in_spaces = elements_in_spaces(model);
     let wholes = aggregate_wholes(&model.entities);
+    let in_site: HashSet<usize> = super::site_ground::surfaces(model)
+        .iter()
+        .copied()
+        .collect();
     model
         .entities
         .iter()
@@ -6416,6 +6619,9 @@ pub fn placements(model: &IfcModel) -> Vec<Option<Placement>> {
             };
             if folded.contains(&index) {
                 return Some(Placement::Folded);
+            }
+            if in_site.contains(&index) {
+                return Some(Placement::InSite);
             }
             // An out-of-range index is a caller bug; treat it as unbound
             // rather than silently dropping the element or pinning it to an
@@ -6455,7 +6661,7 @@ pub fn storey_of(placements: &[Option<Placement>], index: usize) -> Option<usize
     for _ in 0..16 {
         match (*placements.get(at)?)? {
             Placement::OnStorey(storey) => return Some(storey),
-            Placement::InBuilding | Placement::Folded => return None,
+            Placement::InBuilding | Placement::Folded | Placement::InSite => return None,
             Placement::InSpace(next)
             | Placement::PartOf(next)
             | Placement::Opening { host: next } => {

@@ -199,8 +199,10 @@ pub fn recover_partition_schema_mvp(
             listed_framing,
         } = recover_2023_records(rf, revit_version, &mut out, &mut wall_reads);
         without_reinforcement(rf, &mut out.products);
+        name_ground_surfaces(rf, revit_version, &mut out.products);
         without_spaces_bounded_by_links(rf, &mut out.rooms);
         attach_room_outlines(rf, revit_version, &mut out.rooms);
+        attach_room_heights(rf, revit_version, &mut out.rooms);
         // --- Pipes' types and centrelines, from their own native record
         // (RE-370) ---
         attach_native_pipes(rf, revit_version, &mut out.products);
@@ -312,6 +314,16 @@ pub fn recover_partition_schema_mvp(
         // --- Walls', floors' and roofs' layers, for their material layer
         // sets (RE-114) ---
         attach_wall_layers(rf, revit_version, &mut out.walls, &mut wall_reads);
+        // --- Each door's and window's placement axes, from the transform
+        // its `InstanceInfo` holds (RE-450) and the flips `attach_cut_loop_openings_32`
+        // read (RE-343), along its host wall (RE-347, RE-474), as on 2024
+        // to 2027. The walls' native direction is read above. ---
+        attach_opening_placement_axes(
+            rf,
+            revit_version,
+            &out.walls,
+            [&mut out.doors, &mut out.windows],
+        );
         attach_slab_layers(
             rf,
             revit_version,
@@ -379,6 +391,7 @@ pub fn recover_partition_schema_mvp(
                 .chain(out.windows.iter_mut())
                 .chain(out.slabs.iter_mut())
                 .chain(out.rooms.iter_mut())
+                .chain(out.areas.iter_mut())
                 .chain(out.products.iter_mut()),
         );
         attach_type_functions_32(rf, [&mut out.doors, &mut out.slabs, &mut out.products]);
@@ -391,6 +404,7 @@ pub fn recover_partition_schema_mvp(
                 .chain(out.windows.iter_mut())
                 .chain(out.slabs.iter_mut())
                 .chain(out.rooms.iter_mut())
+                .chain(out.areas.iter_mut())
                 .chain(out.products.iter_mut()),
         );
         // --- A curtain mullion's or panel's IsExternal: its curtain wall's (RE-193, RE-269) ---
@@ -943,6 +957,8 @@ pub fn recover_partition_schema_mvp(
     );
     // --- Toposolids' sub-divisions, which have no type (RE-524) ---
     name_sub_divisions(rf, &mut out.products);
+    // --- The ground from before toposolids (RE-643) ---
+    name_ground_surfaces(rf, revit_version, &mut out.products);
     rf.report_recovery_section(45, RECOVERY_SECTIONS);
     // --- Curtain mullions drawn as an extrusion of their section (RE-243) ---
     attach_mullion_plain_hosts(rf, &mut out.products);

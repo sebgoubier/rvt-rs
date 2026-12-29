@@ -82,6 +82,7 @@
 //! - [`native_glazed_roofs`]: Roofs of sloped glazing, whose type has a curtain grid and no layers (RE-571)
 //! - [`native_graphics_traversal`]: Bounded traversal of saved graphics under the default 3D context
 //! - [`native_grids`]: A project's grid lines: each one's name, its line in plan and how far up and down it reaches (RE-539)
+//! - [`native_ground`]: The surfaces of the ground: the ground itself, its sub-regions and what lies under building pads (RE-643)
 //! - [`native_hosts`]: The element each family instance is hosted on, through the face it was placed on (RE-573)
 //! - [`native_index`]: Native project identities and creation-episode UniqueIds
 //! - [`native_instance_materials`]: The materials a family instance's own parameters give it (RE-200, #355)
@@ -97,12 +98,14 @@
 //! - [`native_parametric_mesh`]: Bounded UV-grid meshing for decoded parametric surfaces
 //! - [`native_parametric_surface`]: Typed evaluators for the non-planar surfaces observed in saved graphs
 //! - [`native_phases`]: The project's phase order, and the elements a last-phase export leaves out (RE-184, #328)
+//! - [`native_project_information`]: A project's number, name and status, and its building's name (RE-658)
 //! - [`native_project_units`]: The project's display unit for every spec, from its `UnitsElem` (RE-445)
 //! - [`native_railing_materials`]: The materials a railing's rails, balusters and hand rails are drawn in (RE-548)
 //! - [`native_rebar`]: Reinforcing bars, their centre lines, types and places in a set (RE-543)
 //! - [`native_rendered_content`]: Family types whose family is rendered content (RE-202, #355)
 //! - [`native_saved_mesh`]: Tessellation of bounded saved planar and cylindrical BRep faces
 //! - [`native_saved_scene`]: Current native saved-graphics extraction with explicit shared-symbol closure
+//! - [`native_schedules`]: The schedules saved in a project, their definitions and their tables as Revit last drew them (RE-652)
 //! - [`native_solid_materials`]: What each solid of an element's saved body is drawn in (RE-550)
 //! - [`native_segments`]: Forward-only physical partition markers and continuation groups
 //! - [`native_symbol_cuts`]: The outline a door or window cuts in its host, from the native record of the symbol that draws it (RE-215)
@@ -162,6 +165,7 @@ pub mod native_form_geometry;
 pub mod native_glazed_roofs;
 pub mod native_graphics_traversal;
 pub mod native_grids;
+pub mod native_ground;
 pub mod native_hosts;
 pub mod native_index;
 pub mod native_instance_materials;
@@ -179,12 +183,14 @@ pub mod native_parameters;
 pub mod native_parametric_mesh;
 pub mod native_parametric_surface;
 pub mod native_phases;
+pub mod native_project_information;
 pub mod native_project_units;
 pub mod native_railing_materials;
 pub mod native_rebar;
 pub mod native_rendered_content;
 pub mod native_saved_mesh;
 pub mod native_saved_scene;
+pub mod native_schedules;
 pub mod native_segments;
 pub mod native_solid_materials;
 pub mod native_stair_materials;

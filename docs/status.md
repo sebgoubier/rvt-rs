@@ -451,8 +451,8 @@ inside the OctetProof claimed surface.
 RE-343): the decoded Door and Window records carry `m_hand_flipped` and
 `m_facing_flipped`, the `m_flippedX` and `m_flippedY` booleans of their
 native record, on Revit 2024 to 2027 (1,820 of 1,820 doors and windows of
-Autodesk's samples; the booleans are read on 2015 to 2023 too, but those
-releases decode no Door or Window records). No door or window is stored as
+Autodesk's samples; on 2015 to 2023 the booleans now also appear on the
+decoded Door and Window records, RE-616). No door or window is stored as
 a reflection, so `m_opening_facing`, the stored transform's Y axis, holds
 the hand flip only. For an element set in a plain wall rvt-rs binds, Revit's
 own placement is the stored axes reversed where the two booleans differ:
@@ -483,8 +483,7 @@ and [42106731054](https://github.com/DrunkOnJava/rvt-rs/actions/runs/42106731054
 cuts it no opening, is placed the same way, reversed also where its curtain
 wall's `m_isFlipped` is set (RE-474, #1494): 269 of 269 equal to Revit's on
 the BIM4LCA office's four files and RE1 Architecture (Measure run
-[43688985749](https://github.com/DrunkOnJava/rvt-rs/actions/runs/43688985749) (kept: each model's `probe_score.txt`, its rows with `"rule": true`, in the [file list][kept-16])). Another door bound to none, an element with no stored transform
-(Revit 2023 and older) and a turned instance keep the default axes, which say
+[43688985749](https://github.com/DrunkOnJava/rvt-rs/actions/runs/43688985749) (kept: each model's `probe_score.txt`, its rows with `"rule": true`, in the [file list][kept-16])). Another door bound to none, a roof-hosted door or window and a turned instance keep the default axes, which say
 nothing of the direction they face; the origin is still the record box's
 centre, more than 0.5 ft from Revit's on all 1,061 walled doors and windows
 scored (#1465, RE-357): Revit's is the stored origin plus an offset that is
@@ -502,6 +501,21 @@ each saved by three releases, exercise it; 28 and 42 the 2024 save places by
 the rule are left on the default axes in the 2026 and 2027 saves of
 `rac_advanced`, not scored
 (`reports/element-framing/RE-347-door-window-placement-axes.md`).
+**On Revit 2015 to 2023, doors and windows set in a wall take their stored
+placement axes too** (RE-616, #1158; owner-approved split at Revit 2023):
+on 2015 to 2022 a plain-wall opening reverses the stored X axis where its two
+flips differ, while a door in a curtain wall keeps the stored X itself; from
+2023 a plain-wall opening keeps that rule, while a curtain-wall door reverses
+its stored X when exactly one of the two flips differing and the curtain wall
+being flipped is true (both cancel), and is marked as placed from a stored host
+as on 2024. Revit's own 2019, 2020 and 2023 IFC exports of `rac_basic` give
+these axes on all 31 wall-hosted doors and windows in each save (16 exports);
+Revit 2019's own IFC2X3 export of `rac_advanced` agrees on all 124 axes of 100
+doors and 24 windows, including four flipped curtain-wall doors the former rule
+turned. The two roof-hosted skylights stay on the default axes, as in 2024.
+The owner's Revit 2017 and 2021 exports agree; there is no same-year 2022
+oracle here, so 2022 is unverified. 2024 to 2027 are unchanged
+(`reports/element-framing/RE-616-older-door-window-placement-axes.md`).
 **Storeys on Revit 2024 are the Revit `Level` elements themselves, names
 and elevations together** (#218, RE-24). A `Level` record carries the
 same 88-byte element-record prologue with `OST_Levels` (−2000240) at
@@ -2660,6 +2674,30 @@ for byte main's, and the same-project gates pass (the three `rac_basic` saves
 among their 9 samples hold the category). No other model in Measure places a
 Furniture System
 (`reports/element-framing/RE-352-furniture-systems.md`).
+
+**RE-653 (2026-12-27)** reads the levels of walls, columns and beams as parameters: a wall's Base and Top Constraint,
+a column's Base and Top Level with their offsets, and the Reference Level of a beam that names one. They equal Revit's
+on all 964 walls, 282 columns and 8 beams of its exports with property sets
+(`reports/element-framing/RE-653-levels-of-walls-columns-and-beams.md`).
+
+**RE-652 (2026-12-27)** reads the schedules saved in a project, for the Excel workbook. Each one's rows are worked
+out from its definition and held against the table that Revit saved with it. It gets a sheet only where they agree,
+and the overview names the others with the reason. Schedules of views, levels and grids, material takeoffs, key
+schedules and those with elements of linked files are left out
+(`reports/element-framing/RE-652-saved-schedules.md`).
+
+**RE-643 (2026-12-25)** writes the ground of a project from before toposolids, a topography surface,
+which was missing. As in Revit's exports it's the body of the `IfcSite`, which takes its name. From
+Revit 2026 on only the first surface is, and a further one, a sub-region and the ground under a
+building pad are elements of their own. On nine pairs of a project and its export by Revit 2024
+to 2027, four of them of two small projects of our own, every surface is Revit's to 0.001 mm (Core
+Interior and two of our own are public, the others local only)
+(`reports/element-framing/RE-643-the-ground-in-the-site.md`).
+
+**RE-658 (2026-12-25)** names the project, its site and its building as Revit's export does:
+`IfcProject` by the project's number, name and status, `IfcBuilding` by the building's name, and
+`IfcSite` as `Default` where no ground names it. They're read from the project's information, on
+every release from 2015 to 2027 (`reports/element-framing/RE-658-the-project-and-its-building-by-name.md`).
 
 **RE-641 (2026-12-25)** writes a family of any category but a mass, with the class Revit gives it
 (#2547). 22 categories were left out, among them medical equipment, security and nurse call devices,

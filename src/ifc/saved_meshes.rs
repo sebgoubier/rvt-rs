@@ -64,18 +64,19 @@ use super::entities::{
 };
 use super::export_content::{
     BEAM_AXIS_BODY_SOURCE, BEAM_BOX_BODY_SOURCE, INSTANCE_ORIENTED_BODY_SOURCE,
-    INSTANCE_TURNED_BODY_SOURCE, RECORD_BBOX_BODY_SOURCE, SAVED_MESH_ELEMENT_ID_SHARED,
-    SAVED_MESH_NO_GRAPHICS, SAVED_MESH_NO_MESH, SAVED_MESH_NO_TRIANGLES,
-    SAVED_MESH_NOT_CANDIDATE_PREFIX, SAVED_MESH_NOT_CLOSED, SAVED_MESH_NOT_OFFERED_PREFIX,
-    SAVED_MESH_PARTIAL_PREFIX, SAVED_MESH_PARTIAL_PROPERTY, SAVED_MESH_REFUSAL_PROPERTY,
-    SLAB_SHAPE_REFUSAL_PROPERTY, SPACE_KIND_FAMILY_INSTANCE, SPACE_KIND_PROPERTY,
-    SPACE_OUTLINE_SAVED_MESH, SPACE_OUTLINE_SOURCE_PROPERTY, SPACE_OUTLINE_STORED_SOLID,
-    SPACE_OUTLINE_STORED_SOLID_EDGES, SPACE_OUTLINE_STORED_SOLID_FACES, WALL_BASE_REFUSAL_PROPERTY,
-    WALL_BASE_SOURCE_PROPERTY, WALL_END_NOT_MARKED_PROPERTY, WALL_END_ORDER_DEPENDENT_PROPERTY,
-    WALL_END_REFUSAL_PROPERTY, WALL_END_SOURCE_PROPERTY, WALL_LAYER_JOIN_HEIGHT_SOURCE_PROPERTY,
-    WALL_PROFILE_CHECK_PROPERTY, WALL_PROFILE_CUT_PROPERTY, WALL_PROFILE_REFUSAL_PROPERTY,
-    WALL_PROFILE_SOURCE_PROPERTY, WALL_PROFILE_TOP_PROPERTY, WALL_TOP_SLOPED_BODY_HEIGHT_SOURCE,
-    WALL_TOP_STEPPED_BODY_HEIGHT_SOURCE, WALL_TOP_STUB_PROPERTY,
+    INSTANCE_TURNED_BODY_SOURCE, RECORD_BBOX_BODY_SOURCE, SAVED_MESH_BEAM_NOT_COMPARED,
+    SAVED_MESH_ELEMENT_ID_SHARED, SAVED_MESH_NO_GRAPHICS, SAVED_MESH_NO_MESH,
+    SAVED_MESH_NO_TRIANGLES, SAVED_MESH_NOT_CANDIDATE_PREFIX, SAVED_MESH_NOT_CLOSED,
+    SAVED_MESH_NOT_OFFERED_PREFIX, SAVED_MESH_PARTIAL_PREFIX, SAVED_MESH_PARTIAL_PROPERTY,
+    SAVED_MESH_REFUSAL_PROPERTY, SLAB_SHAPE_REFUSAL_PROPERTY, SPACE_KIND_FAMILY_INSTANCE,
+    SPACE_KIND_PROPERTY, SPACE_OUTLINE_SAVED_MESH, SPACE_OUTLINE_SOURCE_PROPERTY,
+    SPACE_OUTLINE_STORED_SOLID, SPACE_OUTLINE_STORED_SOLID_EDGES, SPACE_OUTLINE_STORED_SOLID_FACES,
+    WALL_BASE_REFUSAL_PROPERTY, WALL_BASE_SOURCE_PROPERTY, WALL_END_NOT_MARKED_PROPERTY,
+    WALL_END_ORDER_DEPENDENT_PROPERTY, WALL_END_REFUSAL_PROPERTY, WALL_END_SOURCE_PROPERTY,
+    WALL_LAYER_JOIN_HEIGHT_SOURCE_PROPERTY, WALL_PROFILE_CHECK_PROPERTY, WALL_PROFILE_CUT_PROPERTY,
+    WALL_PROFILE_REFUSAL_PROPERTY, WALL_PROFILE_SOURCE_PROPERTY, WALL_PROFILE_TOP_PROPERTY,
+    WALL_TOP_SLOPED_BODY_HEIGHT_SOURCE, WALL_TOP_STEPPED_BODY_HEIGHT_SOURCE,
+    WALL_TOP_STUB_PROPERTY,
 };
 use super::mesh_beam_ends::{self, BeamMesh, move_ends};
 #[cfg(feature = "unstable-research")]
@@ -126,6 +127,13 @@ pub const TOPOSOLID_NO_BODY_SOURCE: &str = "none_toposolid_record_box_withheld";
 /// Of a held-out Revit 2021 project's rooms 59 more have Revit's body drawn from their outline
 /// than from their mesh, and so do the 2 drawn as their box (#1158).
 const MESH_ROOM_REVIT_VERSIONS: std::ops::RangeInclusive<u32> = 2023..=2027;
+
+/// The releases before [`MESH_ROOM_REVIT_VERSIONS`] whose uneven rooms read
+/// `Qto_SpaceBaseQuantities.NetVolume` from their saved mesh while keeping the
+/// outline body (RE-529): it is the volume of Revit's own room body, to 0.003 %,
+/// on Autodesk's `rac_advanced` of 2015 to 2020 and `rac_basic` of 2016 to 2023
+/// (RE-615, #1158).
+const ROOM_MESH_VOLUME_REVIT_VERSIONS: std::ops::RangeInclusive<u32> = 2015..=2022;
 
 /// The releases a wall takes its shape or its cuts (RE-520, RE-584 to RE-588, RE-593) and its
 /// quantities (RE-388, RE-569, RE-596) from its saved mesh on.
@@ -617,22 +625,15 @@ pub fn withhold_railing_boxes(model: &mut IfcModel) -> usize {
     })
 }
 
-/// RE-524: the same for a toposolid or a sub-division of one, whose record box
-/// would bury what stands on it ([`TOPOSOLID_NO_BODY_SOURCE`]). A topography
-/// surface, the terrain of the releases before 2024, is held the same way.
+/// RE-524, RE-643: the same for the ground, a toposolid or an older surface, and for a part of it,
+/// whose record box would bury what stands on it ([`TOPOSOLID_NO_BODY_SOURCE`]).
 pub fn withhold_toposolid_boxes(rf: &crate::RevitFile, model: &mut IfcModel) -> usize {
     let categories = rf.walked_builtin_categories();
     withhold_boxes(model, TOPOSOLID_NO_BODY_SOURCE, |_, tag| {
-        let category = tag
-            .and_then(|tag| tag.parse::<u32>().ok())
-            .and_then(|id| categories.get(&id).copied().flatten());
-        matches!(
-            category,
-            Some(
-                crate::partition_element_records::OST_TOPOSOLID
-                    | crate::partition_element_records::OST_TOPOGRAPHY
-            )
-        )
+        use crate::partition_element_records::{OST_TOPOGRAPHY, OST_TOPOSOLID};
+        tag.and_then(|tag| tag.parse::<u32>().ok())
+            .and_then(|id| categories.get(&id).copied().flatten())
+            .is_some_and(|category| matches!(category, OST_TOPOSOLID | OST_TOPOGRAPHY))
     })
 }
 
@@ -1286,7 +1287,11 @@ fn attach_impl(
     let release = rf.basic_file_info().map_or(0, |info| info.version);
     let uneven = rf
         .uneven_rooms()
-        .filter(|_| viewer_faces || MESH_ROOM_REVIT_VERSIONS.contains(&release))
+        .filter(|_| {
+            viewer_faces
+                || MESH_ROOM_REVIT_VERSIONS.contains(&release)
+                || ROOM_MESH_VOLUME_REVIT_VERSIONS.contains(&release)
+        })
         .unwrap_or_default();
     let mut rooms: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     for (index, entity) in model.entities.iter().enumerate() {
@@ -1324,6 +1329,7 @@ fn attach_impl(
         let IfcEntity::BuildingElement {
             ifc_type,
             type_guid: Some(tag),
+            location_feet,
             property_set: Some(set),
             ..
         } = entity
@@ -1338,6 +1344,13 @@ fn attach_impl(
             || !along_its_line
             || !scope.includes(ifc_type)
         {
+            continue;
+        }
+        if location_feet.is_none() {
+            refusals.push((
+                index,
+                format!("{SAVED_MESH_NOT_CANDIDATE_PREFIX}no_location"),
+            ));
             continue;
         }
         if let Ok(id) = tag.parse::<u64>() {
@@ -1600,6 +1613,8 @@ fn attach_impl(
     let mut place = |mut element: crate::native_saved_scene::SavedElement,
                      rendered: bool|
      -> anyhow::Result<()> {
+        let room_volume_only = rooms.contains_key(&element.identity.element_id)
+            && ROOM_MESH_VOLUME_REVIT_VERSIONS.contains(&release);
         if let Some(shifts) = railings.get(&element.identity.element_id) {
             let whole = partial_refusal(&element.meshes, strict).is_none();
             if whole && !element.meshes.primitives.is_empty() {
@@ -1609,8 +1624,9 @@ fn attach_impl(
                     .insert(element.identity.element_id, copies);
             }
         }
-        if by_id.contains_key(&element.identity.element_id)
-            || rooms.contains_key(&element.identity.element_id)
+        if [&by_id, &rooms, &beam_lines]
+            .iter()
+            .any(|kind| kind.contains_key(&element.identity.element_id))
         {
             seen.insert(element.identity.element_id);
         }
@@ -1653,6 +1669,9 @@ fn attach_impl(
             let reason = partial_refusal(&element.meshes, strict).unwrap_or_else(|| refusal.into());
             if let Some(indices) = by_id.get(&element.identity.element_id) {
                 report.partial += indices.len();
+                refusals.extend(indices.iter().map(|index| (*index, reason.clone())));
+            }
+            if let Some(indices) = beam_lines.get(&element.identity.element_id) {
                 refusals.extend(indices.iter().map(|index| (*index, reason.clone())));
             }
             if let Some(&index) = hosts.get(&element.identity.element_id) {
@@ -1709,7 +1728,8 @@ fn attach_impl(
                 let layered = !drawn && layers.is_some_and(|count| count > 1);
                 // Such a wall has no corner to lose. It stands where its mesh does, or is that
                 // mesh, as a wall of a single layer is (RE-593).
-                let layers_end_together = layered && mesh_wall_ends::ends_flat(model, *index);
+                let layers_end_together =
+                    layered && mesh_wall_ends::ends_flat(model, *index, &wall_places);
                 let as_one_layer = (!drawn && (one_layer || layers_end_together))
                     .then(|| {
                         let openings = (!from_mesh).then_some(&openings);
@@ -1786,7 +1806,10 @@ fn attach_impl(
             .get(&element.identity.element_id)
             .map(Vec::as_slice)
         {
-            let whole = partial_refusal(&element.meshes, strict).is_none();
+            let refused = partial_refusal(&element.meshes, strict);
+            let whole = refused.is_none();
+            // Nothing else tells that the beam isn't as Revit last drew it (#2282).
+            refusals.extend(refused.map(|reason| (*index, reason)));
             // #2158: a body many times the beam's own mesh across its line
             // is a record box that holds more than the beam: drawn from its
             // mesh, as a box is.
@@ -1815,10 +1838,27 @@ fn attach_impl(
                 } else if let Some(found) = beam_mesh_quantities(primitives) {
                     beams.push((*index, found));
                 }
-                if let Some(BeamMesh::Ends(shifts)) = read {
-                    beam_ends.push((*index, shifts));
-                }
+                let kept = match read {
+                    Some(BeamMesh::Ends(shifts)) => {
+                        beam_ends.push((*index, shifts));
+                        None
+                    }
+                    Some(BeamMesh::Kept(reason)) => Some(reason),
+                    None => Some(SAVED_MESH_BEAM_NOT_COMPARED),
+                    Some(BeamMesh::Same | BeamMesh::Other) => None,
+                };
+                // One without a surface has said so above.
+                let kept = kept.filter(|_| !primitives.is_empty());
+                refusals.extend(kept.map(|reason| (*index, reason.to_string())));
             }
+        }
+        // Which of several beams of one ElementId the mesh is of isn't known.
+        if let Some(several @ [_, _, ..]) = beam_lines
+            .get(&element.identity.element_id)
+            .map(Vec::as_slice)
+        {
+            let shared = SAVED_MESH_ELEMENT_ID_SHARED.to_string();
+            refusals.extend(several.iter().map(|index| (*index, shared.clone())));
         }
         // #1710: a column whose mesh is a vertical prism of another section
         // than its type's rectangle is drawn from its mesh, as a box is.
@@ -1918,7 +1958,9 @@ fn attach_impl(
         if let Some([index]) = rooms.get(&element.identity.element_id).map(Vec::as_slice) {
             match room_mesh_refusal(model, *index, &element.meshes, strict) {
                 None => {
-                    report.candidates += 1;
+                    if !room_volume_only {
+                        report.candidates += 1;
+                    }
                     mesh_body = Some([*index]);
                 }
                 Some(why) => refusals.push((*index, why)),
@@ -2041,7 +2083,9 @@ fn attach_impl(
             &style_materials,
             part_materials_all,
             terrain_material.filter(|_| terrain_ids.contains(&element.identity.element_id)),
-        ) {
+        )
+        .filter(|_| !room_volume_only)
+        {
             part_runs.push((*index, runs));
             // A face split into regions of other materials is drawn by those here alone. What's
             // measured below is measured on whole faces: a region's corner on the edge of its
@@ -2069,6 +2113,14 @@ fn attach_impl(
             flat.then(|| solids_volume_up_to(most_touching, &vertices, &triangles))
                 .flatten()
         });
+        // #1158: on these releases an uneven room keeps the body its outline
+        // draws (RE-529); only the closed shell's volume is taken from the mesh.
+        if room_volume_only {
+            if let Some(volume) = net_volume {
+                volumes.push((*index, volume));
+            }
+            return Ok(());
+        }
         let plate_width = volume
             .filter(|_| ifc_type.eq_ignore_ascii_case("IFCPLATE"))
             .and_then(|volume| box_plan_width(&vertices, &triangles, volume));
@@ -2334,7 +2386,7 @@ fn attach_impl(
     add_plate_widths(model, &plate_widths);
     add_covering_areas(model, &covering_areas);
     // #1645: a candidate the scene held no graphics for keeps its box too.
-    for (id, indices) in by_id.iter().chain(&rooms) {
+    for (id, indices) in by_id.iter().chain(&rooms).chain(&beam_lines) {
         if !seen.contains(id) {
             refusals.extend(
                 indices
@@ -2342,6 +2394,11 @@ fn attach_impl(
                     .map(|index| (*index, SAVED_MESH_NO_GRAPHICS.to_string())),
             );
         }
+    }
+    // A room that takes only its volume from its mesh is drawn from its outline either way.
+    if ROOM_MESH_VOLUME_REVIT_VERSIONS.contains(&release) {
+        let rooms: BTreeSet<usize> = rooms.values().flatten().copied().collect();
+        refusals.retain(|(index, _)| !rooms.contains(index));
     }
     for (index, reason) in refusals {
         note_refusal(model, index, reason);

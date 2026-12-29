@@ -394,9 +394,15 @@ for dir in "$RESULTS"/holdout-*/ "$RESULTS"/bimcollab-*/ "$RESULTS"/racadv-*/; d
     for f in "$dir"names_vs_ifc.txt; do
       [ -f "$f" ] || continue
       grep -E '^ +[0-9]+  (system family|family instance|[a-z ]+) \| Ifc[A-Za-z]+ \| Name (equal|differs) \| ObjectType (equal|differs)$' "$f" | sed 's/^/names: /' || true
+      # The project, its site and its building: which of their texts are Revit's (RE-658).
+      grep -E '^ +[0-9]+  top of the tree \| Ifc(Project|Site|Building) \| (Name|Description|ObjectType|LongName|Phase) (equal|differs)$' "$f" | sed 's/^/names: /' || true
       # How an ObjectType that differs relates to Revit's (#1472), in fixed words and Revit's
       # codes of languages (RE-622).
       grep -E "^ +[0-9]+  (system family|family instance|[a-z ]+) \\| Ifc[A-Za-z]+ \\| ObjectType pattern: (rvt-rs writes none|Revit writes none|case only|spacing or punctuation only|Revit's is the type part of rvt-rs's|rvt-rs's is the type part of Revit's|Revit's extends rvt-rs's|rvt-rs's extends Revit's|same family, other type|other family, same type|same built-in family, in [A-Z/]{3,51} here and [A-Z/]{3,51} there|other)$" "$f" | sed 's/^/names: /' || true
+    done
+    for f in "$dir"ground_vs_ifc.txt; do
+      [ -f "$f" ] || continue
+      grep -E "^ground in all: (Revit's export has none|only (Revit|rvt-rs)'s|every corner (within (0\.01 mm|1 mm|5 cm)|further than 5 cm) of the other's surface, the area (within (a millionth|0\.01%|1%)|off by more than 1%))$" "$f" || true
     done
     for f in "$dir"layer_sets_vs_ifc.txt; do
       [ -f "$f" ] || continue

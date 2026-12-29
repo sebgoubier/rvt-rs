@@ -171,12 +171,18 @@ mod old_add_in_data;
 mod old_save_revit_class;
 #[path = "../old_wall_types.rs"]
 mod old_wall_types;
+#[path = "../older_area_is_external.rs"]
+mod older_area_is_external;
 #[path = "../older_walls.rs"]
 mod older_walls;
 #[path = "../one_member_partitions.rs"]
 mod one_member_partitions;
+#[path = "../open_difat_chain.rs"]
+mod open_difat_chain;
 #[path = "../opening_cut_limits.rs"]
 mod opening_cut_limits;
+#[path = "../opening_placement_axes_before_2024.rs"]
+mod opening_placement_axes_before_2024;
 #[path = "../opening_solids.rs"]
 mod opening_solids;
 #[path = "../parameter_diagnostics.rs"]
@@ -223,6 +229,10 @@ mod resource_limits_cli;
 mod revit_global_ids;
 #[path = "../revit_property_sets.rs"]
 mod revit_property_sets;
+#[path = "../room_height_before_2024.rs"]
+mod room_height_before_2024;
+#[path = "../room_net_volume_before_2024.rs"]
+mod room_net_volume_before_2024;
 #[path = "../rooms_by_their_solid.rs"]
 mod rooms_by_their_solid;
 #[path = "../rooms_floors_from_records_only.rs"]
@@ -247,6 +257,8 @@ mod saved_hermite_recovery;
 mod saved_mesh_face_regions;
 #[path = "../saved_mesh_limits.rs"]
 mod saved_mesh_limits;
+#[path = "../saved_schedules.rs"]
+mod saved_schedules;
 #[path = "../saved_shared_plane_boundary.rs"]
 mod saved_shared_plane_boundary;
 #[path = "../schema_bbox_marker.rs"]
@@ -324,3 +336,5 @@ mod wall_profile_openings;
 mod witness_registry;
 #[path = "../witness_verdict.rs"]
 mod witness_verdict;
+#[path = "../workbook.rs"]
+mod workbook;

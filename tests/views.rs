@@ -16,6 +16,10 @@ use rvt::RevitFile;
 use rvt::research::views::{SunStudy, ViewCatalog, ViewKind};
 use std::path::PathBuf;
 
+/// What a sample is expected to hold: its name, the views whose section box
+/// is on, and the view styles (element id, display style) it carries.
+type SampleExpectation = (&'static str, &'static [u64], &'static [(u64, i64)]);
+
 fn office() -> Option<PathBuf> {
     let Some(dir) = std::env::var_os("RVT_NORDIC_LCA_DIR").map(PathBuf::from) else {
         eprintln!("skipping: RVT_NORDIC_LCA_DIR is not set");
@@ -212,7 +216,7 @@ fn section_boxes_and_styles_of_autodesk_samples_are_read() {
         eprintln!("skipping: RVT_AUTODESK_VERSIONS_DIR is not set");
         return;
     };
-    let expected: [(&str, &[u64], &[(u64, i64)]); 2] = [
+    let expected: [SampleExpectation; 2] = [
         (
             "racadvanced-2018.rvt",
             &[168550, 233081, 249634],

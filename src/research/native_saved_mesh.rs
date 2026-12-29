@@ -215,6 +215,25 @@ fn normals_face_the_front(points: &[[f64; 3]], facets: &[[u32; 3]], normals: &[[
         })
         && any
 }
+/// Whether no facet is turned over, by `normals`, one for each of `points` (`m_normalsFlag` 0):
+/// one is where the normal of each of its corners points against its winding (RE-643). A normal
+/// is the mean of the facets around its point, so where two steep sides meet it can lean more
+/// than a right angle from one of them.
+fn point_normals_follow_winding(
+    points: &[[f64; 3]],
+    facets: &[[u32; 3]],
+    normals: &[[f64; 3]],
+) -> bool {
+    use crate::vector_math::{cross, dot, sub};
+    points.len() == normals.len()
+        && facets.iter().all(|facet| {
+            let [a, b, c] = facet.map(|at| points[at as usize]);
+            let winding = cross(sub(b, a), sub(c, a));
+            facet
+                .iter()
+                .any(|at| dot(winding, normals[*at as usize]) >= 0.0)
+        })
+}
 fn close(a: [f64; 2], b: [f64; 2]) -> bool {
     (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-7
 }
@@ -511,13 +530,38 @@ fn bisect_crossing_edge(
             break;
         }
         let step = 1e-6 * (1. + x.abs());
-        let slope = (height(x + step)? - height(x - step)?) / (2. * step);
+        // A curved face ends at its range, and at its border the slope is that of the inner side.
+        let slope = match (height(x + step), height(x - step)) {
+            (Ok(ahead), Ok(behind)) => (ahead - behind) / (2. * step),
+            (Ok(ahead), Err(_)) => (ahead - value) / step,
+            (Err(_), Ok(behind)) => (value - behind) / step,
+            (Err(error), Err(_)) => return Err(error),
+        };
         ensure!(
             slope.is_finite() && slope.abs() > 1e-9,
             "edge refinement found no slope"
         );
-        x -= value / slope;
-        ensure!(x.is_finite(), "edge refinement left the parameters");
+        let mut next = x - value / slope;
+        ensure!(next.is_finite(), "edge refinement left the parameters");
+        if evaluate(along(next)).is_err() {
+            // The step leaves the curved face, so it goes as far as the face's border.
+            let mut inside = x;
+            for _ in 0..60 {
+                let halfway = inside.midpoint(next);
+                if evaluate(along(halfway)).is_ok() {
+                    inside = halfway;
+                } else {
+                    next = halfway;
+                }
+            }
+            if (inside - x).abs() <= 1e-12 * (1. + x.abs()) {
+                // The face ends before the plane does, and the edge is at its border there.
+                reached = value.abs() < SAME_VERTEX_FEET;
+                break;
+            }
+            next = inside;
+        }
+        x = next;
     }
     ensure!(reached, "edge refinement did not reach the plane");
     let exact = along(x);
@@ -1108,6 +1152,7 @@ fn refined_plane_edge(
     let mut shared_endpoint = None;
     let mut chord_mesh = None;
     let mut shared_strip_edges = SharedStripEdges::new();
+    let mut range = None;
     let (u_values, v_values, evaluate): (Vec<f64>, Vec<f64>, SurfaceEval) = if kind == "CylSurf" {
         let profile = CylinderTessellationProfile::default();
         let mesh = cylinder_face_with_shared_edges(g, other, profile, &mut shared_strip_edges)?;
@@ -1162,6 +1207,7 @@ fn refined_plane_edge(
                 chord_mesh = Some(crate::native_parametric_mesh::mesh_grid(g, other, &grid)?);
             }
         }
+        range = Some(grid.surface.bounds());
         (
             grid.u,
             grid.v,
@@ -1180,6 +1226,18 @@ fn refined_plane_edge(
         samples.push(point::<2>(&sample["uv"][other_side])?);
     }
     samples.push(point::<2>(&ends[1]["uv"][other_side])?);
+    if let Some(range) = range {
+        // The curved face's own loop takes a sample up to 1e-7 past its range as one on its
+        // border, where its surface can be evaluated.
+        for sample in &mut samples {
+            for k in 0..2 {
+                let within = sample[k].clamp(range[0][k], range[1][k]);
+                if (1e-9..=1e-7).contains(&(sample[k] - within).abs()) {
+                    sample[k] = within;
+                }
+            }
+        }
+    }
     let start = samples[0];
     let end = *samples.last().unwrap();
     let axis = isoparametric_axis(&samples);
@@ -1213,36 +1271,19 @@ fn refined_plane_edge(
             .sum::<f64>();
         (p, residual)
     };
-    // On the viewer's route an edge is held to `SHARED_EDGE_TOLERANCE_FT`, not the
-    // export's 1e-7 ft. The revolution trim planner of #2085 (a research switch), which
-    // coordinates the curved face's end with the plane's, keeps the strict bound.
-    let coordinated = kind == "SurfRev" && shared_plane_anchor_enabled();
-    let tolerant = !coordinated && crate::native_parametric_mesh::on_viewer_route();
-    let plane_point = |uv: [f64; 2]| -> [f64; 3] {
-        std::array::from_fn(|k| origin[k] + uv[0] * x[k] + uv[1] * y[k])
-    };
-    // Whether the curved face's sample, projected on the plane at `p`, is the plane's own
-    // sample `expected`.
-    let agrees = |p: [f64; 2], expected: [f64; 2]| -> bool {
-        if tolerant {
-            crate::vector_math::distance(plane_point(p), plane_point(expected))
-                <= SHARED_EDGE_TOLERANCE_FT
-        } else {
-            close(p, expected)
-        }
-    };
-    let project = |uv: [f64; 2]| -> Result<[f64; 2]> {
+    let project_within = |uv: [f64; 2], feet: f64| -> Result<[f64; 2]> {
         let (p, residual) = project_model(evaluate(uv)?);
         ensure!(
-            residual
-                <= if tolerant {
-                    SHARED_EDGE_TOLERANCE_FT * SHARED_EDGE_TOLERANCE_FT
-                } else {
-                    1e-14
-                },
+            residual <= feet * feet,
             "shared curved edge leaves adjacent plane"
         );
         Ok(p)
+    };
+    let project = |uv: [f64; 2]| project_within(uv, 1e-7);
+    // The two faces hold the edge apart by no more than what is one vertex to Revit.
+    let settle = |uv: [f64; 2]| project_within(uv, SAME_VERTEX_FEET);
+    let own_point = |uv: [f64; 2]| -> [f64; 3] {
+        std::array::from_fn(|k| origin[k] + uv[0] * x[k] + uv[1] * y[k])
     };
     ensure!(
         samples.len() == original.len(),
@@ -1251,23 +1292,12 @@ fn refined_plane_edge(
     // #2085: an end sample of the curved face's
     // that leaves the plane, within `PLANE_ANCHOR_LIMIT` of the plane's own saved sample there,
     // is taken as that saved sample, which Revit's export holds at a contributor's chairs. The
-    // samples between must still lie on the plane. On the viewer's route any end within
-    // `SHARED_EDGE_TOLERANCE_FT` of the plane's own sample is, and the samples between are
-    // held to the same tolerance, projected on the plane.
+    // samples between must still lie on the plane.
     let last = samples.len() - 1;
     let anchor = |i: usize| -> Result<Option<[f64; 2]>> {
         // Only the revolution trim planner supplies a coordinated endpoint.
-        if coordinated {
+        if kind == "SurfRev" && shared_plane_anchor_enabled() {
             return Ok((shared_endpoint == Some(i)).then_some(original[i]));
-        }
-        if tolerant {
-            let q = evaluate(samples[i])?;
-            let (p, residual) = project_model(q);
-            if residual <= 1e-14 && close(p, original[i]) {
-                return Ok(None);
-            }
-            let apart = crate::vector_math::distance(q, plane_point(original[i]));
-            return Ok((apart <= SHARED_EDGE_TOLERANCE_FT).then_some(original[i]));
         }
         // An end sample that lies on the plane where the plane's own saved sample
         // is needs no anchor.
@@ -1293,7 +1323,7 @@ fn refined_plane_edge(
         {
             return Ok(None);
         }
-        Ok((apart <= PLANE_ANCHOR_LIMIT).then_some(original[i]))
+        Ok((apart < SAME_VERTEX_FEET).then_some(original[i]))
     };
     let anchors = [anchor(0)?, anchor(last)?];
     // The edge's ends, by the curved face's samples: the point an anchor names, else the
@@ -1301,17 +1331,22 @@ fn refined_plane_edge(
     let project_end = |uv: [f64; 2], end: Option<usize>| -> Result<[f64; 2]> {
         match end.and_then(|e| anchors[e]) {
             Some(point) => Ok(point),
-            None => project(uv),
+            None => settle(uv),
         }
     };
     for (i, (uv, expected)) in samples.iter().zip(&original).enumerate() {
         if (i == 0 && anchors[0].is_some()) || (i == last && anchors[1].is_some()) {
             continue;
         }
-        ensure!(
-            agrees(project(*uv)?, *expected),
-            "shared edge surface samples disagree"
-        );
+        if project(*uv).is_ok_and(|p| close(p, *expected)) {
+            continue;
+        }
+        let (q, own) = (evaluate(*uv)?, own_point(*expected));
+        let apart = (0..3).map(|k| (q[k] - own[k]).powi(2)).sum::<f64>().sqrt();
+        if apart >= SAME_VERTEX_FEET {
+            project(*uv)?;
+            bail!("shared edge surface samples disagree");
+        }
     }
     if let Some(mesh) = chord_mesh {
         let saved = original
@@ -1338,7 +1373,7 @@ fn refined_plane_edge(
             plan.len() <= limit.saturating_add(1),
             PLANAR_BUDGET_EXCEEDED
         );
-        return plan.into_iter().map(project).collect();
+        return plan.into_iter().map(settle).collect();
     }
     let Some(axis) = axis else {
         // Along an edge that crosses both parameters of a face that draws it straight
@@ -1478,15 +1513,6 @@ fn surface_distance(
 /// the anchor takes: just over the 3.88e-4 ft a contributor's chairs part by at their four
 /// plane edges (#2085), fitted to one family on one save.
 const PLANE_ANCHOR_LIMIT: f64 = 3.9e-4;
-/// How far apart, in feet, a plane and the curved face beside it may see their shared edge
-/// on the viewer's route ([`refined_plane_edge`]): each point of the edge on the curved surface (its samples and
-/// the grid's points between them) at most this far off the plane, and each sample, so
-/// projected, at most this far from the plane's own saved sample; an end within it takes the
-/// plane's sample. 5e-4 ft (0.15 mm): Snowdon Towers (2026) parts its road markings, a hand
-/// sink, a slab edge and wall sweeps from their planes by 1e-5 to 3e-4 ft. Beyond it the
-/// edge is refused, as a real disagreement. The export holds both tests to 1e-7 ft, and
-/// the ends off the plane to 3.9e-4 ft ([`PLANE_ANCHOR_LIMIT`]).
-const SHARED_EDGE_TOLERANCE_FT: f64 = 5e-4;
 fn inside(p: [f64; 2], r: &[[f64; 2]]) -> bool {
     let mut hit = false;
     for i in 0..r.len() {
@@ -2071,14 +2097,15 @@ fn joined_ring_keeping(
             let bounds: &[f64] = if crate::native_parametric_mesh::loose_trims() {
                 &[1e-5, 1e-4, 5e-4, 1e-3]
             } else {
-                &[ring_touching()]
+                &[RING_TOUCHING, SAME_VERTEX_FEET]
             };
-            output = bounds.iter().find_map(|&touching| {
-                segments
-                    .iter()
-                    .all(|s| length(s[0], s[s.len() - 1]) >= touching)
-                    .then(|| joined_within(&segments, Some((&*length, touching)), keeps))
-                    .flatten()
+            output = bounds.iter().find_map(|&under| {
+                let longer = |s: &Vec<[f64; 2]>| length(s[0], s[s.len() - 1]) >= under;
+                if !segments.iter().all(longer) {
+                    return None;
+                }
+                let length = &*length;
+                joined_within(&segments, Some(Loose { length, under }), keeps)
             });
         }
     }
@@ -2102,26 +2129,74 @@ const RING_TOUCHING: f64 = 1e-5;
 /// loop of 77 edges has one gap of 1.17e-5 ft between two edges is drawn, not
 /// refused with the whole wall then drawn as a box (Scenoptic lot 2b, a façade
 /// of 40 windows).
+#[cfg(test)]
 const VIEWER_RING_TOUCHING: f64 = 5e-4;
-/// [`RING_TOUCHING`], or [`VIEWER_RING_TOUCHING`] on the viewer's route.
-fn ring_touching() -> f64 {
-    if crate::native_parametric_mesh::on_viewer_route() {
-        VIEWER_RING_TOUCHING
-    } else {
-        RING_TOUCHING
+/// Two points this close, in feet, are one vertex to Revit: 0.16 mm, the value of
+/// `Application.VertexTolerance` in its API. Of the 1,678 outlines with a gap that RE-623 counts,
+/// 1,661 are within it, up to 99% of it.
+pub(crate) const SAME_VERTEX_FEET: f64 = 0.000_523_383_279_5;
+/// Join `next` to the outline `ring` at two ends that are one vertex to Revit
+/// ([`SAME_VERTEX_FEET`]). Revit saves no edge shorter than that and leaves the outline open
+/// there, so both ends stay, where the faces across their edges end too. Where an edge runs
+/// past the vertex the outline would run back, and that edge's end goes, with any other point
+/// of it that's `at_vertex` with the other edge's end and runs back.
+pub(crate) fn meet_at_vertex(
+    ring: &mut Vec<[f64; 2]>,
+    mut next: Vec<[f64; 2]>,
+    at_vertex: impl Fn([f64; 2], [f64; 2]) -> bool,
+    runs_back: impl Fn([f64; 2], [f64; 2], [f64; 2]) -> bool,
+) {
+    let mut ended = false;
+    while let [.., before, last] = ring[..] {
+        if !(at_vertex(last, next[0]) && runs_back(before, last, next[0])) {
+            break;
+        }
+        ring.pop();
+        ended = true;
+    }
+    if let (false, Some(&last)) = (ended, ring.last()) {
+        while next.len() > 1 && at_vertex(last, next[0]) && runs_back(last, next[0], next[1]) {
+            next.remove(0);
+        }
+    }
+    ring.extend(next);
+}
+/// [`meet_at_vertex`] for the outline's last end and its first.
+pub(crate) fn close_at_vertex(
+    ring: &mut Vec<[f64; 2]>,
+    at_vertex: impl Fn([f64; 2], [f64; 2]) -> bool,
+    runs_back: impl Fn([f64; 2], [f64; 2], [f64; 2]) -> bool,
+) {
+    let mut ended = false;
+    while let [first, _, .., before, last] = ring[..] {
+        if !(at_vertex(last, first) && runs_back(before, last, first)) {
+            break;
+        }
+        ring.pop();
+        ended = true;
+    }
+    while let (false, [first, second, .., _, last]) = (ended, &ring[..]) {
+        if !(at_vertex(*last, *first) && runs_back(*last, *first, *second)) {
+            break;
+        }
+        ring.remove(0);
     }
 }
-/// How a gap's step along the surface is measured, where the ring joins touching ends, and
-/// the bound under which two ends touch ([`ring_touching`]).
-type Loose<'a> = Option<(&'a dyn Fn([f64; 2], [f64; 2]) -> f64, f64)>;
+/// Where a ring joins ends that part: how a gap's step along the surface is measured, and
+/// `under` what step, in feet, two ends are one point.
+#[derive(Clone, Copy)]
+struct Loose<'a> {
+    length: &'a dyn Fn([f64; 2], [f64; 2]) -> f64,
+    under: f64,
+}
 /// The ring `segments` make, each edge joined at its end within 1e-7 of the ring's last
 /// point in the parameters ([`close`]). With `loose`, an edge whose nearer end's step
-/// along the surface is under [`RING_TOUCHING`] joins too, that end taken as the ring's
+/// along the surface is under its bound joins too, that end taken as the ring's
 /// last point, and so may the last edge's far end and the first point. `None` where
 /// neither way round the first edge closes.
 fn joined_within(
     segments: &[Vec<[f64; 2]>],
-    loose: Loose<'_>,
+    loose: Option<Loose<'_>>,
     keeps: &BTreeMap<usize, Keep>,
 ) -> Option<Vec<[f64; 2]>> {
     for reverse in [false, true] {
@@ -2137,13 +2212,13 @@ fn joined_within(
                 out.extend_from_slice(&s[1..])
             } else if close(last, tail) {
                 out.extend(s.iter().rev().skip(1).copied())
-            } else if let Some((length, touching)) = loose {
+            } else if let Some(Loose { length, under }) = loose {
                 let (head_step, tail_step) = (length(last, s[0]), length(last, tail));
                 let (near, far) = (head_step.min(tail_step), head_step.max(tail_step));
                 // With no coordinated join this is the touching join's own test, unchanged.
                 let keep = keeps.get(&k).copied();
-                let joins = if near < touching {
-                    far >= touching
+                let joins = if near < under {
+                    far >= under
                 } else {
                     keep.is_some() && near < COORDINATED_LIMIT && far >= COORDINATED_LIMIT
                 };
@@ -2151,8 +2226,23 @@ fn joined_within(
                     valid = false;
                     break;
                 }
+                if near >= RING_TOUCHING && keep.is_none() {
+                    let mut next = s.clone();
+                    if tail_step <= head_step {
+                        next.reverse();
+                    }
+                    let su = length([0., 0.], [1., 0.]);
+                    let sv = length([0., 0.], [0., 1.]);
+                    let turns_back = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
+                        (b[0] - a[0]) * (c[0] - b[0]) * su * su
+                            + (b[1] - a[1]) * (c[1] - b[1]) * sv * sv
+                            < 0.
+                    };
+                    meet_at_vertex(&mut out, next, |a, b| length(a, b) < under, turns_back);
+                    continue;
+                }
                 // Keeping Q drops the ring's own last point instead of the next edge's end.
-                let skip = if near >= touching && keep == Some(Keep::Next) {
+                let skip = if near >= RING_TOUCHING && keep == Some(Keep::Next) {
                     out.pop();
                     0
                 } else {
@@ -2174,25 +2264,52 @@ fn joined_within(
         let (first, last) = (out[0], *out.last().unwrap());
         if close(first, last) {
             out.pop();
-            return Some(out);
-        }
-        if loose.is_some_and(|(length, touching)| length(last, first) < touching) {
-            out.pop();
-            return Some(out);
+            if out.len() >= 3 {
+                return Some(out);
+            }
+            continue;
         }
         // The closing gap: P is the ring's last point and Q its first.
-        if let (Some((length, _)), Some(keep)) = (loose, keeps.get(&0)) {
+        if let Some(Loose { length, under }) = loose {
             let d = length(last, first);
-            if (RING_TOUCHING..COORDINATED_LIMIT).contains(&d) {
-                match keep {
-                    Keep::Next => out.pop(),
-                    Keep::Own => Some(out.remove(0)),
-                };
+            match keeps.get(&0) {
+                Some(Keep::Own) if (RING_TOUCHING..COORDINATED_LIMIT).contains(&d) => {
+                    out.remove(0);
+                }
+                Some(Keep::Next) if (RING_TOUCHING..COORDINATED_LIMIT).contains(&d) => {
+                    out.pop();
+                }
+                _ if d < RING_TOUCHING => {
+                    out.pop();
+                }
+                _ if d < under => {
+                    let su = length([0., 0.], [1., 0.]);
+                    let sv = length([0., 0.], [0., 1.]);
+                    let turns_back = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
+                        (b[0] - a[0]) * (c[0] - b[0]) * su * su
+                            + (b[1] - a[1]) * (c[1] - b[1]) * sv * sv
+                            < 0.
+                    };
+                    close_at_vertex(&mut out, |a, b| length(a, b) < under, turns_back);
+                }
+                _ => continue,
+            }
+            if out.len() >= 3 {
                 return Some(out);
             }
         }
     }
     None
+}
+
+/// The rings of the plane face `fi` as its polygon takes them, for `probe_2085_trim_breaks`.
+pub fn plane_rings(g: &ObjectGraph, fi: usize) -> Result<Vec<Vec<[f64; 2]>>> {
+    let index = PointerIndex::new(g);
+    let ring = |li| {
+        let limit = PLANAR_FACE_POINT_BUDGET;
+        ring_impl(g, &index, fi, li, EdgeSide::Plane, limit)
+    };
+    face_loops(g, &index, fi)?.into_iter().map(ring).collect()
 }
 
 /// How far apart neighbouring edges' ends lie in one ring of a plane or cylinder face,
@@ -5170,6 +5287,8 @@ pub(crate) fn graphics_impl<'a>(
                 // where every one of them follows the winding: a mesh misread can't pass that.
                 // The viewer draws a mesh whose normals are off by rounding on its smallest
                 // facets, with its winding's own.
+                // One with a normal for each point (0), which is how a ground from before
+                // toposolids is saved, is read where they turn no facet over (RE-643).
                 let topology_class = topology.class_name.as_str();
                 let f = &topology.fields;
                 let vertices = f["m_pointsArr"]
@@ -5214,10 +5333,11 @@ pub(crate) fn graphics_impl<'a>(
                 // A generic model's mesh of class `FacetedTopology45` does the same.
                 // Smoothed over a steep cut they can point to a facet's back: the
                 // facets are then drawn with their own winding's normals.
-                let per_vertex = viewer
-                    && !one_a_facet
-                    && normals.len() != triangles.len()
-                    && normals.len() == vertices.len();
+                let one_a_point =
+                    !one_a_facet && !normals.is_empty() && normals.len() == vertices.len();
+                // On the viewer's route, the points' normals are read where they
+                // turn no facet over.
+                let per_vertex = viewer && one_a_point && normals.len() != triangles.len();
                 let vertex_normals =
                     per_vertex && vertex_normals_follow_winding(&vertices, &triangles, &normals);
                 if one_a_facet {
@@ -5229,9 +5349,20 @@ pub(crate) fn graphics_impl<'a>(
                         triangles.retain(|t| facet_normal(&vertices, t).is_some());
                         normals.clear();
                     }
+                } else if one_a_point {
+                    if per_vertex {
+                        // The points' normals turn a facet over: the facets are then
+                        // drawn with their own winding's normals.
+                        if !vertex_normals {
+                            normals.clear();
+                        }
+                    } else if !point_normals_follow_winding(&vertices, &triangles, &normals) {
+                        ensure!(viewer, "stored normals do not follow the winding");
+                        normals.clear();
+                    }
                 } else {
                     ensure!(
-                        normals.is_empty() || normals.len() == triangles.len() || per_vertex,
+                        normals.is_empty() || normals.len() == triangles.len(),
                         "unsupported normal cardinality"
                     );
                 }
@@ -5261,43 +5392,39 @@ pub(crate) fn graphics_impl<'a>(
                     });
                     return transform(&mut decoded[0], selected.world_transform);
                 }
-                let facet_normals = !normals.is_empty() && !per_vertex;
-
-                let mut expanded_vertices = Vec::new();
-                let mut expanded_normals = Vec::new();
-                let mut expanded_triangles = Vec::new();
-                for (i, t) in triangles.iter().enumerate() {
-                    let base = expanded_vertices.len() as u32;
-                    if vertex_normals {
+                // A point's normal is the normal of the points that share it; the
+                // consumers accept a primitive whose normals are one per vertex.
+                let (vertices, normals, triangles) = if one_a_point && !normals.is_empty() {
+                    (vertices, normals, triangles)
+                } else {
+                    let facet_normals = !normals.is_empty();
+                    let mut expanded_vertices = Vec::new();
+                    let mut expanded_normals = Vec::new();
+                    let mut expanded_triangles = Vec::new();
+                    for (i, t) in triangles.iter().enumerate() {
+                        let base = expanded_vertices.len() as u32;
+                        let normal = if facet_normals {
+                            normals[i]
+                        } else {
+                            let a = vertices[t[0] as usize];
+                            let b = vertices[t[1] as usize];
+                            let c = vertices[t[2] as usize];
+                            let u: [f64; 3] = std::array::from_fn(|k| b[k] - a[k]);
+                            let v: [f64; 3] = std::array::from_fn(|k| c[k] - a[k]);
+                            [
+                                u[1] * v[2] - u[2] * v[1],
+                                u[2] * v[0] - u[0] * v[2],
+                                u[0] * v[1] - u[1] * v[0],
+                            ]
+                        };
                         for idx in t {
                             expanded_vertices.push(vertices[*idx as usize]);
-                            expanded_normals.push(normals[*idx as usize]);
+                            expanded_normals.push(normal);
                         }
                         expanded_triangles.push([base, base + 1, base + 2]);
-                        continue;
                     }
-                    let normal = if facet_normals {
-                        normals[i]
-                    } else {
-                        let a = vertices[t[0] as usize];
-                        let b = vertices[t[1] as usize];
-                        let c = vertices[t[2] as usize];
-                        let u: [f64; 3] = std::array::from_fn(|k| b[k] - a[k]);
-                        let v: [f64; 3] = std::array::from_fn(|k| c[k] - a[k]);
-                        [
-                            u[1] * v[2] - u[2] * v[1],
-                            u[2] * v[0] - u[0] * v[2],
-                            u[0] * v[1] - u[1] * v[0],
-                        ]
-                    };
-                    for idx in t {
-                        expanded_vertices.push(vertices[*idx as usize]);
-                        expanded_normals.push(normal);
-                    }
-                    expanded_triangles.push([base, base + 1, base + 2]);
-                }
-                let (vertices, normals, triangles) =
-                    (expanded_vertices, expanded_normals, expanded_triangles);
+                    (expanded_vertices, expanded_normals, expanded_triangles)
+                };
                 decoded.push(Primitive {
                     source_owner_id: selected.source_owner_id,
                     object_index: oi,
@@ -5401,9 +5528,9 @@ fn transform(p: &mut Primitive, m: [[f64; 4]; 4]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        COORDINATED_LIMIT, EDGE_SAGITTA, EdgeLimits, Keep, PLANAR_FACE_POINT_BUDGET,
-        PLANAR_WORK_BUDGET, RING_TOUCHING, StepLength, VIEWER_RING_TOUCHING, area, band_mesh,
-        cross, distance_to_chord, isoparametric_axis, joined_ring, joined_ring_keeping,
+        EDGE_SAGITTA, EdgeLimits, Keep, PLANAR_FACE_POINT_BUDGET, PLANAR_WORK_BUDGET,
+        RING_TOUCHING, SAME_VERTEX_FEET, StepLength, VIEWER_RING_TOUCHING, area, band_mesh, cross,
+        distance_to_chord, isoparametric_axis, joined_ring, joined_ring_keeping,
         normals_follow_winding, planar_points_with, refine_crossing_edge,
         refine_crossing_edge_within, regions_tile, regions_tile_within,
         retain_boundary_points_within, ring_points_with, split_pinched_rings,
@@ -6414,8 +6541,13 @@ mod tests {
     }
 
     #[test]
-    fn a_gap_just_over_the_bound_stays_refused() {
-        let error = joined_ring(square_with_gap(RING_TOUCHING * 1.001), plane_steps).unwrap_err();
+    fn two_ends_within_a_vertex_both_stay_and_a_wider_gap_is_refused() {
+        for gap in [RING_TOUCHING * 1.001, SAME_VERTEX_FEET * 0.999] {
+            let ring = joined_ring(square_with_gap(gap), plane_steps).unwrap();
+            assert_eq!(ring.len(), 5, "{ring:?}");
+        }
+        let error =
+            joined_ring(square_with_gap(SAME_VERTEX_FEET * 1.001), plane_steps).unwrap_err();
         assert_eq!(error.to_string(), "disconnected UV boundary");
     }
 
@@ -6527,9 +6659,9 @@ mod tests {
     }
 
     #[test]
-    fn an_approved_gap_just_over_the_limit_stays_refused() {
+    fn an_approved_gap_wider_than_a_vertex_stays_refused() {
         let keeps = BTreeMap::from([(2, Keep::Own)]);
-        let segments = square_with_gap(COORDINATED_LIMIT * 1.001);
+        let segments = square_with_gap(SAME_VERTEX_FEET * 1.001);
         assert!(joined_ring_keeping(segments, plane_steps, &keeps).is_err());
     }
 
@@ -6542,7 +6674,12 @@ mod tests {
             vec![[1., 1.], [0., 1.]],
             vec![[0., 1.], [0., gap]],
         ];
-        assert!(joined_ring(segments.clone(), plane_steps).is_err());
+        let both = joined_ring(segments.clone(), plane_steps).unwrap();
+        assert_eq!(
+            both.len(),
+            5,
+            "without the approval both ends stay: {both:?}"
+        );
         let keeps = BTreeMap::from([(0, Keep::Own)]);
         let ring = joined_ring_keeping(segments, plane_steps, &keeps).unwrap();
         assert_eq!(ring.len(), 4, "{ring:?}");
@@ -7808,7 +7945,7 @@ mod tests {
     }
 
     // 3e-4 ft (0.09 mm) between the plane and the cylinder's edge, as a road marking
-    // of Snowdon Towers Architectural measures: within `SHARED_EDGE_TOLERANCE_FT`.
+    // of Snowdon Towers Architectural measures: within 5e-4 ft.
     #[test]
     fn shared_curved_edge_within_tolerance_meshes() {
         meshes_both_faces(&plane_on_cylinder(3e-4, 0.));

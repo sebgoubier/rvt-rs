@@ -2,8 +2,8 @@
 
 use crate::native_parameters::ObjectGraph;
 use crate::native_parametric_surface::ParametricSurface;
-use crate::native_saved_mesh::FaceMesh;
 use crate::native_saved_mesh::recovery::switch_enabled;
+use crate::native_saved_mesh::{FaceMesh, SAME_VERTEX_FEET, close_at_vertex, meet_at_vertex};
 use crate::vector_math::distance;
 use crate::viewer_density;
 use anyhow::{Context, Result, ensure};
@@ -280,6 +280,69 @@ fn ruled_surface_component(
     let refused_before = component.iter().any(|face| invalid_by_face.contains(face));
     Ok((component, refused_before))
 }
+
+/// How many rows a ruled face needs between its profiles so that, cut into `steps` along them, no
+/// cell's two triangles leave it by more than `bar` feet.
+///
+/// Its lines from one profile to the other are straight, so a cell leaves them only by its twist:
+/// what its four corners lack of a parallelogram, out of their plane. The triangles are off by a
+/// quarter of that at most, in the cell's middle. Between two parallel profiles there's none. A
+/// profile that is curved has a bow of its own, so there the twist gets a quarter of the bar.
+fn ruled_rows(
+    profile1: &crate::native_parametric_surface::Curve,
+    profile2: &crate::native_parametric_surface::Curve,
+    steps: usize,
+    bar: f64,
+) -> f64 {
+    // A collapsed ruled face (a cone to a point) has no twist between its profiles.
+    if [profile1, profile2]
+        .iter()
+        .any(|curve| matches!(curve, crate::native_parametric_surface::Curve::Point(_)))
+    {
+        return 1.;
+    }
+    let straight = [profile1, profile2]
+        .iter()
+        .all(|curve| matches!(curve, crate::native_parametric_surface::Curve::Line { .. }));
+    let bar = if straight { bar } else { bar / 4. };
+    let corners = |i: usize| {
+        [profile1, profile2].map(|curve| {
+            let [from, to] = curve.range();
+            curve.eval(from + (to - from) * i as f64 / steps as f64)
+        })
+    };
+    let less = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] { std::array::from_fn(|k| a[k] - b[k]) };
+    let length = |p: [f64; 3]| p.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let mut farthest = 0.0_f64;
+    let mut before = corners(0);
+    for i in 1..=steps {
+        let here = corners(i);
+        let along = less(here[0], before[0]);
+        let across = less(before[1], before[0]);
+        let twist = less(less(here[1], here[0]), across);
+        let normal = [
+            along[1] * across[2] - along[2] * across[1],
+            along[2] * across[0] - along[0] * across[2],
+            along[0] * across[1] - along[1] * across[0],
+        ];
+        // A cell with two corners in one place or nearly collinear edges has no stable plane.
+        let normal_len = length(normal);
+        let off = if normal_len > 1e-9 * length(along) * length(across) {
+            (0..3).map(|k| twist[k] * normal[k]).sum::<f64>().abs() / normal_len
+        } else {
+            length(twist)
+        };
+        farthest = farthest.max(off);
+        before = here;
+    }
+    (farthest / (4. * bar)).ceil().max(1.)
+}
+
+/// The most steps a face's grid may have in one direction.
+const AXIS_STEPS: f64 = 10_000.;
+
+/// The most steps [`ruled_rows`] walks for one component, over all of its faces.
+const ROW_STEPS: f64 = 100_000.;
 
 /// The most trim loops a face may hold.
 const MAX_TRIM_LOOPS: usize = 64;
@@ -695,6 +758,7 @@ fn trim_is_rectangle(
     segments: &[Vec<[f64; 2]>],
     min: [f64; 2],
     max: [f64; 2],
+    bound: f64,
     try_joined_polygon: bool,
     tolerance: [f64; 2],
 ) -> Result<TrimOutline> {
@@ -725,6 +789,23 @@ fn trim_is_rectangle(
     let mut use_polygon = false;
     for (side, intervals) in sides.iter_mut().enumerate() {
         let axis = if side % 2 == 0 { 0 } else { 1 };
+        let corner = if matches!(side, 0 | 3) { min } else { max };
+        // Whether two places along this side are one vertex to Revit, in a loop that joins so.
+        let one_vertex = |a: f64, b: f64| -> Result<bool> {
+            let at = |t: f64| {
+                let mut p = corner;
+                p[axis] = t;
+                surface.evaluate(p[0], p[1])
+            };
+            Ok(bound >= SAME_VERTEX_FEET && distance(at(a)?, at(b)?) < SAME_VERTEX_FEET)
+        };
+        // Revit saves no edge as short as that.
+        if intervals.is_empty()
+            && one_vertex(min[axis], max[axis])?
+            && one_vertex(min[axis], min[axis].midpoint(max[axis]))?
+        {
+            continue;
+        }
         if intervals.is_empty() {
             // A revolution's pole, or the explicitly saved point at one
             // end of a ruled patch, collapses a horizontal UV side.
@@ -753,12 +834,11 @@ fn trim_is_rectangle(
             if !try_joined_polygon || a >= b {
                 return Ok(false);
             }
-            let corner = if matches!(side, 0 | 3) { min } else { max };
             Ok(surface.hermite_iso_trim_length_within(axis, corner[1 - axis], a, b, 1e-6))
         };
         let mut end = min[axis];
         for p in intervals {
-            if (p[0] - end).abs() >= tolerance[axis] {
+            if (p[0] - end).abs() >= tolerance[axis] && !one_vertex(end, p[0])? {
                 ensure!(
                     within_gap(end, p[0])?,
                     "overlapping or incomplete trim perimeter"
@@ -767,7 +847,7 @@ fn trim_is_rectangle(
             }
             end = p[1];
         }
-        if (end - max[axis]).abs() >= tolerance[axis] {
+        if (end - max[axis]).abs() >= tolerance[axis] && !one_vertex(end, max[axis])? {
             ensure!(within_gap(end, max[axis])?, "incomplete trim perimeter");
             use_polygon = true;
         }
@@ -804,6 +884,9 @@ fn loop_polygon(
     keeps: &Keeps,
     relaxed: bool,
 ) -> Result<Vec<[f64; 2]>> {
+    if bound >= SAME_VERTEX_FEET {
+        return loop_polygon_at_vertices(surface, segments);
+    }
     if bound > STRICT_JOIN {
         return loop_polygon_within(surface, segments, bound, keeps);
     }
@@ -897,6 +980,74 @@ fn loop_polygon(
                 "a trim loop needs three points"
             );
             return Ok(ring);
+        }
+    }
+    loop_polygon_at_vertices(surface, segments)
+}
+
+/// [`loop_polygon`] where the loop's edges end at vertices of Revit's, up to
+/// [`SAME_VERTEX_FEET`] apart. Both ends stay ([`meet_at_vertex`]), and the polygon runs between
+/// them where that run is at the vertex, too, which it isn't across a seam.
+fn loop_polygon_at_vertices(
+    surface: &ParametricSurface,
+    segments: &[Vec<[f64; 2]>],
+) -> Result<Vec<[f64; 2]>> {
+    let at = |p: [f64; 2]| surface.evaluate(p[0], p[1]);
+    let same =
+        |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() <= 1e-7 && (a[1] - b[1]).abs() <= 1e-7;
+    let near = |p: [f64; 2], q: [f64; 2]| {
+        let apart = at(p).and_then(|p| Ok(distance(p, at(q)?)));
+        apart.is_ok_and(|feet| feet < SAME_VERTEX_FEET)
+    };
+    // Test reversal in 3D model coordinates, since UV axes can differ in scale on curved surfaces.
+    let turns_back = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
+        let (Ok(a), Ok(b), Ok(c)) = (at(a), at(b), at(c)) else {
+            return false;
+        };
+        (0..3).map(|k| (b[k] - a[k]) * (c[k] - b[k])).sum::<f64>() < 0.
+    };
+    let at_one_vertex = |p: [f64; 2], q: [f64; 2]| -> Result<bool> {
+        let from = at(p)?;
+        for t in [0.25, 0.5, 0.75, 1.] {
+            let between = std::array::from_fn(|k| p[k] + t * (q[k] - p[k]));
+            if distance(from, at(between)?) >= SAME_VERTEX_FEET {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    for reverse in [false, true] {
+        let mut ring = segments[0].clone();
+        if reverse {
+            ring.reverse();
+        }
+        let mut joined = true;
+        for seg in &segments[1..] {
+            let last = *ring.last().context("empty trim edge")?;
+            let p = at(last)?;
+            let mut next = seg.clone();
+            if distance(p, at(seg[seg.len() - 1])?) < distance(p, at(seg[0])?) {
+                next.reverse();
+            }
+            if same(last, next[0]) {
+                ring.extend(next.into_iter().skip(1));
+            } else if at_one_vertex(last, next[0])? {
+                meet_at_vertex(&mut ring, next, near, turns_back);
+            } else {
+                joined = false;
+                break;
+            }
+        }
+        let (first, last) = (ring[0], ring[ring.len() - 1]);
+        if joined && at_one_vertex(last, first)? {
+            if same(last, first) {
+                ring.pop();
+            } else {
+                close_at_vertex(&mut ring, near, turns_back);
+            }
+            if ring.len() >= 3 {
+                return Ok(ring);
+            }
         }
     }
     anyhow::bail!("a trim loop does not close in the surface's parameters")
@@ -1186,6 +1337,22 @@ fn loop_join_bound(surface: &ParametricSurface, segments: &[Vec<[f64; 2]>]) -> R
 /// loop's own last point ([`crate::native_saved_mesh::coordinated_join_keeps`]).
 type Keeps = BTreeMap<usize, bool>;
 
+/// Whether the loop's edges join whole within `bound`, each at its nearer end and none of them
+/// shorter than it.
+fn joins_whole(
+    surface: &ParametricSurface,
+    segments: &[Vec<[f64; 2]>],
+    bound: f64,
+) -> Result<bool> {
+    let at = |p: [f64; 2]| surface.evaluate(p[0], p[1]);
+    for seg in segments {
+        if distance(at(seg[0])?, at(*seg.last().unwrap())?) < bound {
+            return Ok(false);
+        }
+    }
+    joins_within(&at, segments, bound)
+}
+
 /// `loop_polygon` at a bound looser than `STRICT_JOIN` (#2085 candidate). A gap at or over
 /// `bound` that `keeps` names, under the coordinated join's limit, keeps the end it names
 /// instead of the point halfway; a step across a seam or to a pole is still refused.
@@ -1409,6 +1576,9 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
     let mut bounds = Vec::new();
     let mut keeps = Vec::new();
     let loose = loose_trims();
+    // Whether an edge that crosses both parameters is shared with a face that is no plane. Such
+    // an edge follows the grid of each of its faces.
+    let mut crosses_curved = false;
     let mut next = Some(pointer(g, fi, &f.fields["m_pFirstLoop"])?.context("face loop")?);
     while let Some(li) = next {
         ensure!(seen_loops.insert(li), "trim loop cycle");
@@ -1419,11 +1589,12 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
         let (bound, keep) = if loose || loop_closes(&surface, &segments)? {
             (STRICT_JOIN, Keeps::new())
         } else {
-            let loose = if research_trim {
-                loop_join_bound(&surface, &segments)?
-            } else {
-                None
-            };
+            let loose =
+                if research_trim && matches!(&surface, ParametricSurface::HermiteSurf { .. }) {
+                    loop_join_bound(&surface, &segments)?
+                } else {
+                    None
+                };
             if let Some(bound) = loose {
                 (bound, Keeps::new())
             } else {
@@ -1433,21 +1604,27 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
                     .into_iter()
                     .map(|(at, keep_q, _)| (at, keep_q))
                     .collect();
-                ensure!(
-                    !keep.is_empty(),
-                    "disconnected parametric trim in model coordinates"
-                );
-                // `loop_join_bound`'s guard, kept: an edge shorter than the bound could join at
-                // either end, so the loop stays refused.
-                let at = |p: [f64; 2]| surface.evaluate(p[0], p[1]);
-                for seg in &segments {
+                if keep.is_empty() {
+                    // Keep HermiteSurf inside its measured opt-in repair scope (<= 1e-5 ft).
                     ensure!(
-                        distance(at(seg[0])?, at(*seg.last().unwrap())?)
-                            >= LOOP_JOIN_BOUNDS[LOOP_JOIN_BOUNDS.len() - 1],
+                        !matches!(&surface, ParametricSurface::HermiteSurf { .. })
+                            && joins_whole(&surface, &segments, SAME_VERTEX_FEET)?,
                         "disconnected parametric trim in model coordinates"
                     );
+                    (SAME_VERTEX_FEET, keep)
+                } else {
+                    // `loop_join_bound`'s guard, kept: an edge shorter than the bound could join
+                    // at either end, so the loop stays refused.
+                    let at = |p: [f64; 2]| surface.evaluate(p[0], p[1]);
+                    for seg in &segments {
+                        ensure!(
+                            distance(at(seg[0])?, at(*seg.last().unwrap())?)
+                                >= LOOP_JOIN_BOUNDS[LOOP_JOIN_BOUNDS.len() - 1],
+                            "disconnected parametric trim in model coordinates"
+                        );
+                    }
+                    (LOOP_JOIN_BOUNDS[LOOP_JOIN_BOUNDS.len() - 1], keep)
                 }
-                (LOOP_JOIN_BOUNDS[LOOP_JOIN_BOUNDS.len() - 1], keep)
             }
         };
         bounds.push(bound);
@@ -1455,6 +1632,8 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
         // The spans come from the clamped samples the loop's polygon is made of, so
         // that a vertex the cells put on one lies on it exactly.
         for (points, edge) in segments.iter().zip(&edges) {
+            crosses_curved |=
+                edge.is_none() && crate::native_saved_mesh::isoparametric_axis(points).is_none();
             if let Some(edge) = edge {
                 chord_edges.insert(*edge);
                 chords.extend(points.windows(2).map(|w| [w[0], w[1]]));
@@ -1517,12 +1696,18 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
             } else {
                 [1e-7; 2]
             };
-        let outline =
-            trim_is_rectangle(&surface, &loops[0], min, max, try_joined_polygon, tolerance);
-        if loose {
-            outline.unwrap_or(TrimOutline::General)
-        } else {
-            outline?
+        match trim_is_rectangle(
+            &surface,
+            &loops[0],
+            min,
+            max,
+            bounds[0],
+            try_joined_polygon,
+            tolerance,
+        ) {
+            Ok(outline) => outline,
+            Err(_error) if loose => TrimOutline::General,
+            Err(error) => return Err(error),
         }
     } else {
         TrimOutline::General
@@ -1602,13 +1787,19 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
                     .into_iter()
                     .map(|v| (origin[0] + v * direction[0]).hypot(origin[1] + v * direction[1]))
                     .fold(0., f64::max);
+                // A line in one plane with the axis makes a cylinder, a cone or a disc, and lies
+                // in it whole. Any other makes a surface that curves along it, too. Where a face
+                // of another curved surface shares an edge that crosses the grid, the steps stay:
+                // the edge is only as close to the surface as they are.
+                let beside = origin[0] * direction[1] - origin[1] * direction[0];
+                let in_plane = beside.abs() <= 1e-9 * length(*direction);
                 // The generators are straight: the viewer does not divide them.
-                let along = if viewer {
+                let step = if !crosses_curved && (in_plane || viewer) {
                     max[1] - min[1]
                 } else {
                     1. / length(*direction)
                 };
-                (angular(radius), along)
+                (angular(radius), step)
             }
             // A step around the axis bows from its chord by the radius the
             // profile reaches over the face's own `v`: the grid takes the farthest.
@@ -1673,13 +1864,13 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
                 ruled_surface_component(g, fi)?
             };
             if !narrowed {
-                // A component `main`'s guard accepted keeps the grid it always
-                // had, one normalized grid across its ruled patches, so that no
-                // export drawn before changes (#1683).
+                // A component `main`'s guard accepted keeps the steps along its
+                // profiles that it always had (#1683).
                 //
                 // A shared normalized grid across ruled patches preserves their
                 // common straight generator edges even when profile lengths differ.
                 let mut n = 1.0_f64;
+                let mut profiles = Vec::new();
                 for i in component.into_iter().filter(|i| {
                     g.objects
                         .get(*i)
@@ -1734,8 +1925,18 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
                     let (db, nb) = profile_steps(&profile2);
                     let mixed = length(std::array::from_fn(|k| da[k] - db[k]));
                     n = n.max((mixed / CHORD).sqrt().ceil()).max(na).max(nb);
+                    profiles.push([profile1, profile2]);
                 }
-                (1. / n, 1. / n)
+                // The walk is once for each face and each step. More than `ROW_STEPS` aren't walked:
+                // such a component keeps as many rows as it has steps.
+                let rows = if n * profiles.len() as f64 <= ROW_STEPS {
+                    let rows =
+                        |[one, other]: &[Curve; 2]| ruled_rows(one, other, n as usize, CHORD);
+                    profiles.iter().map(rows).fold(1., f64::max)
+                } else {
+                    n
+                };
+                (1. / n, 1. / rows)
             } else {
                 // Each face takes the grid its own surface needs. Its generators are
                 // straight, so a neighbour's finer grid along a shared generator
@@ -1832,7 +2033,7 @@ fn face_grid_with(g: &ObjectGraph, fi: usize, hermite_chord: f64) -> Result<Face
         }
         let count = ((max[k] - min[k]) / step).ceil().max(1.);
         ensure!(
-            count.is_finite() && count <= 10000.,
+            count.is_finite() && count <= AXIS_STEPS,
             "parametric axis budget exceeded"
         );
         let count = count as usize;
@@ -2573,11 +2774,7 @@ fn trimmed_cells_on(
         let middle = (left + right) / 2.0;
         // Exclude a segment admitted by endpoint tolerance if it does not
         // cross the interior of this narrow strip.
-        if !active.len().is_multiple_of(2)
-            && right - left < KNOT_TOLERANCE
-            && (crate::native_saved_mesh::hermite_recovery_enabled()
-                || switch_enabled(|| std::env::var_os("RVT_2085_NARROW_TRIM_STRIP").is_some()))
-        {
+        if !active.len().is_multiple_of(2) && right - left < KNOT_TOLERANCE {
             active.retain(|s| s.u0 <= middle && middle < s.u1);
         }
         // Whether a segment crosses the strip is then exact, and closed rings always
